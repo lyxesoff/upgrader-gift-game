@@ -1,4 +1,4 @@
-import asyncio
+code_str = '''import asyncio
 import json
 import logging
 import os
@@ -25,10 +25,13 @@ BOT_TOKEN = "9046903041:AAEzqkR1iKykzHv0RP9YndcAiulX4sMzYC0"
 BOT_USERNAME = "UpgraderGiftGame_bot"
 WEBAPP_URL = "https://upgrader-gift-game.onrender.com"
 ADMIN_USERNAME = "huylop"
-# Храним БД в директории рядом со скриптом или в DATA_DIR (например, /var/data на Render при подключении диска)
-DATA_DIR = os.getenv("DATA_DIR", os.path.dirname(os.path.abspath(__file__)))
+
+# Храним БД в надёжном месте: если задан DATA_DIR (например /var/data на Render), кладём туда;
+# иначе в текущую рабочую директорию и дублируем резервный JSON-снимок базы на диск.
+DATA_DIR = os.getenv("DATA_DIR", os.path.dirname(os.path.abspath(__file__)) or ".")
 os.makedirs(DATA_DIR, exist_ok=True)
 DB_PATH = os.path.join(DATA_DIR, "upgrader.db")
+SNAPSHOT_PATH = os.path.join(DATA_DIR, "upgrader_snapshot.json")
 
 WITHDRAW_MIN_REFERRALS = 4
 WITHDRAW_MIN_DEPOSIT = 25.0
@@ -124,21 +127,130 @@ async def sync_referrals_count(db: aiosqlite.Connection, user_id: int) -> int:
     return actual_refs
 
 
+async def save_snapshot(db: aiosqlite.Connection):
+    try:
+        cur = await db.execute(
+            """
+            SELECT user_id, username, stars, deposited_stars, inventory,
+                   referrer_id, ref_counted, referrals_count, last_daily_spin, rig_mode
+            FROM users
+            """
+        )
+        rows = await cur.fetchall()
+        users_list = []
+        for r in rows:
+            users_list.append({
+                "user_id": int(r[0]),
+                "username": r[1] or "",
+                "stars": float(r[2] or 0),
+                "deposited_stars": float(r[3] or 0),
+                "inventory": r[4] or "[]",
+                "referrer_id": r[5],
+                "ref_counted": int(r[6] or 0),
+                "referrals_count": int(r[7] or 0),
+                "last_daily_spin": int(r[8] or 0),
+                "rig_mode": r[9] or "normal",
+            })
+        with open(SNAPSHOT_PATH, "w", encoding="utf-8") as f:
+            json.dump({"users": users_list, "saved_at": int(time.time())}, f, ensure_ascii=False)
+    except Exception as e:
+        logging.warning(f"Не удалось сохранить снапшот: {e}")
+
+
+async def restore_from_snapshot_if_needed(db: aiosqlite.Connection):
+    if not os.path.exists(SNAPSHOT_PATH):
+        return
+    try:
+        with open(SNAPSHOT_PATH, "r", encoding="utf-8") as f:
+            snap = json.load(f)
+        users_list = snap.get("users", [])
+        if not users_list:
+            return
+        for u in users_list:
+            uid = int(u["user_id"])
+            cur = await db.execute(
+                "SELECT stars, deposited_stars, inventory, referrals_count, last_daily_spin FROM users WHERE user_id = ?",
+                (uid,),
+            )
+            existing = await cur.fetchone()
+            snap_stars = float(u.get("stars", 0) or 0)
+            snap_dep = float(u.get("deposited_stars", 0) or 0)
+            snap_inv = u.get("inventory", "[]")
+            snap_refs = int(u.get("referrals_count", 0) or 0)
+            snap_spin = int(u.get("last_daily_spin", 0) or 0)
+
+            if not existing:
+                await db.execute(
+                    """
+                    INSERT OR IGNORE INTO users (
+                        user_id, username, stars, deposited_stars, inventory,
+                        referrer_id, ref_counted, referrals_count, last_daily_spin, rig_mode
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        uid,
+                        u.get("username", ""),
+                        snap_stars,
+                        snap_dep,
+                        snap_inv,
+                        u.get("referrer_id"),
+                        int(u.get("ref_counted", 0) or 0),
+                        snap_refs,
+                        snap_spin,
+                        u.get("rig_mode", "normal"),
+                    ),
+                )
+            else:
+                cur_stars = float(existing[0] or 0)
+                cur_dep = float(existing[1] or 0)
+                cur_inv = existing[2] or "[]"
+                cur_refs = int(existing[3] or 0)
+                cur_spin = int(existing[4] or 0)
+
+                restored_stars = max(cur_stars, snap_stars)
+                restored_dep = max(cur_dep, snap_dep)
+                restored_refs = max(cur_refs, snap_refs)
+                restored_spin = max(cur_spin, snap_spin)
+                try:
+                    cur_inv_len = len(json.loads(cur_inv))
+                except Exception:
+                    cur_inv_len = 0
+                try:
+                    snap_inv_len = len(json.loads(snap_inv))
+                except Exception:
+                    snap_inv_len = 0
+                restored_inv = cur_inv if cur_inv_len >= snap_inv_len else snap_inv
+
+                await db.execute(
+                    """
+                    UPDATE users
+                    SET stars = ?, deposited_stars = ?, inventory = ?,
+                        referrals_count = ?, last_daily_spin = ?
+                    WHERE user_id = ?
+                    """,
+                    (restored_stars, restored_dep, restored_inv, restored_refs, restored_spin, uid),
+                )
+        await db.commit()
+    except Exception as e:
+        logging.warning(f"Не удалось восстановить снапшот: {e}")
+
+
 async def init_db():
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
             """
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
-                username TEXT NOT NULL DEFAULT '',
+                username TEXT NOT NULL DEFAULT \'\',
                 stars REAL NOT NULL DEFAULT 0,
                 deposited_stars REAL NOT NULL DEFAULT 0,
-                inventory TEXT NOT NULL DEFAULT '[]',
+                inventory TEXT NOT NULL DEFAULT \'[]\',
                 referrer_id INTEGER DEFAULT NULL,
                 ref_counted INTEGER NOT NULL DEFAULT 0,
                 referrals_count INTEGER NOT NULL DEFAULT 0,
                 last_daily_spin INTEGER NOT NULL DEFAULT 0,
-                rig_mode TEXT NOT NULL DEFAULT 'normal'
+                rig_mode TEXT NOT NULL DEFAULT \'normal\'
             )
             """
         )
@@ -162,19 +274,21 @@ async def init_db():
             """
         )
         for col_sql in [
-            "ALTER TABLE users ADD COLUMN username TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE users ADD COLUMN username TEXT NOT NULL DEFAULT \'\'",
             "ALTER TABLE users ADD COLUMN deposited_stars REAL NOT NULL DEFAULT 0",
-            "ALTER TABLE users ADD COLUMN inventory TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE users ADD COLUMN inventory TEXT NOT NULL DEFAULT \'[]\'",
             "ALTER TABLE users ADD COLUMN referrer_id INTEGER DEFAULT NULL",
             "ALTER TABLE users ADD COLUMN ref_counted INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE users ADD COLUMN referrals_count INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE users ADD COLUMN last_daily_spin INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE users ADD COLUMN rig_mode TEXT NOT NULL DEFAULT 'normal'",
+            "ALTER TABLE users ADD COLUMN rig_mode TEXT NOT NULL DEFAULT \'normal\'",
         ]:
             try:
                 await db.execute(col_sql)
             except Exception:
                 pass
+
+        await restore_from_snapshot_if_needed(db)
 
         cur = await db.execute("SELECT user_id FROM users")
         all_uids = [int(r[0]) for r in await cur.fetchall()]
@@ -187,6 +301,7 @@ async def init_db():
                 (code, reward, max_uses),
             )
         await db.commit()
+        await save_snapshot(db)
 
 
 async def get_user_data(user_id: int, username: str = "", ref_id: int | None = None) -> dict:
@@ -213,7 +328,7 @@ async def get_user_data(user_id: int, username: str = "", ref_id: int | None = N
                     user_id, username, stars, deposited_stars, inventory,
                     referrer_id, ref_counted, referrals_count, last_daily_spin, rig_mode
                 )
-                VALUES (?, ?, 0, 0, '[]', ?, 0, 0, 0, 'normal')
+                VALUES (?, ?, 0, 0, \'[]\', ?, 0, 0, 0, \'normal\')
                 """,
                 (user_id, clean_uname, valid_ref),
             )
@@ -297,9 +412,9 @@ async def cmd_start(message: Message, command: CommandObject):
     kb = InlineKeyboardBuilder()
     kb.button(text="⚡ Открыть UpgraderGift App", web_app=WebAppInfo(url=WEBAPP_URL))
     await message.answer(
-        "⚡ <b>UpgraderGift — Апгрейдер Подарков!</b>\n\n"
-        "• Покупай подарки в магазине и улучшай их\n"
-        "• Активируй промокоды и крути ежедневный барабан в Профиле\n"
+        "⚡ <b>UpgraderGift — Апгрейдер Подарков!</b>\\n\\n"
+        "• Покупай подарки в магазине и улучшай их\\n"
+        "• Активируй промокоды и крути ежедневный барабан в Профиле\\n"
         "• Приглашай друзей по рефералке — реферал засчитывается после его фри-спина!",
         parse_mode="HTML",
         reply_markup=kb.as_markup(),
@@ -315,7 +430,7 @@ async def cmd_admin(message: Message, state: FSMContext):
     ADMIN_CHAT_ID = user.id
     await state.clear()
     await message.answer(
-        "👑 <b>Админ-панель UpgraderGift (@huylop)</b>\n\nВыбери действие:",
+        "👑 <b>Админ-панель UpgraderGift (@huylop)</b>\\n\\nВыбери действие:",
         parse_mode="HTML",
         reply_markup=admin_main_kb(),
     )
@@ -327,7 +442,7 @@ async def cb_admin_menu(call: CallbackQuery, state: FSMContext):
         return
     await state.clear()
     await call.message.edit_text(
-        "👑 <b>Админ-панель UpgraderGift (@huylop)</b>\n\nВыбери действие:",
+        "👑 <b>Админ-панель UpgraderGift (@huylop)</b>\\n\\nВыбери действие:",
         parse_mode="HTML",
         reply_markup=admin_main_kb(),
     )
@@ -342,8 +457,8 @@ async def cb_bal_user(call: CallbackQuery, state: FSMContext):
     kb = InlineKeyboardBuilder()
     kb.button(text="❌ Отмена", callback_data="adm:menu")
     await call.message.edit_text(
-        "💰 <b>Управление балансом игрока</b>\n\n"
-        "Напиши <code>@username</code> игрока (или его числовой ID).\n"
+        "💰 <b>Управление балансом игрока</b>\\n\\n"
+        "Напиши <code>@username</code> игрока (или его числовой ID).\\n"
         "<i>Важно: игрок должен хотя бы 1 раз зайти в бота.</i>",
         parse_mode="HTML",
         reply_markup=kb.as_markup(),
@@ -381,7 +496,7 @@ async def step_bal_username(message: Message, state: FSMContext):
 
     if not row:
         await message.answer(
-            f"❌ Игрок <code>@{raw}</code> не найден в базе бота.\n"
+            f"❌ Игрок <code>@{raw}</code> не найден в базе бота.\\n"
             "Пусть он сначала зайдёт в бота, и попробуй снова:",
             parse_mode="HTML",
         )
@@ -391,8 +506,8 @@ async def step_bal_username(message: Message, state: FSMContext):
     await state.clear()
 
     await message.answer(
-        f"💰 Игрок: <b>@{target_uname}</b> (ID: <code>{target_uid}</code>)\n"
-        f"Текущий баланс: <b>{fmt_num(cur_stars)} ⭐️</b>\n\n"
+        f"💰 Игрок: <b>@{target_uname}</b> (ID: <code>{target_uid}</code>)\\n"
+        f"Текущий баланс: <b>{fmt_num(cur_stars)} ⭐️</b>\\n\\n"
         "Выбери действие (добавить или убрать звёзды):",
         parse_mode="HTML",
         reply_markup=build_bal_action_kb(target_uid),
@@ -415,6 +530,7 @@ async def apply_balance_delta(target_uid: int, op: str, amount: float) -> tuple[
             new_stars = round(max(0.0, old_stars - amount), 2)
         await db.execute("UPDATE users SET stars = ? WHERE user_id = ?", (new_stars, target_uid))
         await db.commit()
+        await save_snapshot(db)
     return True, uname, new_stars
 
 
@@ -434,9 +550,9 @@ async def cb_bal_op(call: CallbackQuery):
 
     sign = "+" if op == "add" else "-"
     await call.message.edit_text(
-        f"✅ <b>Баланс обновлён!</b>\n\n"
-        f"👤 Игрок: <b>@{uname}</b> (ID: <code>{target_uid}</code>)\n"
-        f"📊 Изменение: <b>{sign}{fmt_num(amount)} ⭐️</b>\n"
+        f"✅ <b>Баланс обновлён!</b>\\n\\n"
+        f"👤 Игрок: <b>@{uname}</b> (ID: <code>{target_uid}</code>)\\n"
+        f"📊 Изменение: <b>{sign}{fmt_num(amount)} ⭐️</b>\\n"
         f"💰 Новый баланс: <b>{fmt_num(new_stars)} ⭐️</b>",
         parse_mode="HTML",
         reply_markup=build_bal_action_kb(target_uid),
@@ -455,9 +571,9 @@ async def cb_bal_custom(call: CallbackQuery, state: FSMContext):
     kb = InlineKeyboardBuilder()
     kb.button(text="❌ Отмена", callback_data="adm:menu")
     await call.message.edit_text(
-        f"✏️ <b>Своя сумма для игрока ID <code>{target_uid}</code></b>\n\n"
-        "Напиши число:\n"
-        "• Чтобы <b>добавить</b>: напиши просто число (например: <code>120</code>)\n"
+        f"✏️ <b>Своя сумма для игрока ID <code>{target_uid}</code></b>\\n\\n"
+        "Напиши число:\\n"
+        "• Чтобы <b>добавить</b>: напиши просто число (например: <code>120</code>)\\n"
         "• Чтобы <b>убрать</b>: напиши с минусом (например: <code>-120</code>)",
         parse_mode="HTML",
         reply_markup=kb.as_markup(),
@@ -491,9 +607,9 @@ async def step_bal_amount(message: Message, state: FSMContext):
 
     sign = "+" if op == "add" else "-"
     await message.answer(
-        f"✅ <b>Баланс обновлён!</b>\n\n"
-        f"👤 Игрок: <b>@{uname}</b> (ID: <code>{target_uid}</code>)\n"
-        f"📊 Изменение: <b>{sign}{fmt_num(amount)} ⭐️</b>\n"
+        f"✅ <b>Баланс обновлён!</b>\\n\\n"
+        f"👤 Игрок: <b>@{uname}</b> (ID: <code>{target_uid}</code>)\\n"
+        f"📊 Изменение: <b>{sign}{fmt_num(amount)} ⭐️</b>\\n"
         f"💰 Новый баланс: <b>{fmt_num(new_stars)} ⭐️</b>",
         parse_mode="HTML",
         reply_markup=build_bal_action_kb(target_uid),
@@ -508,7 +624,7 @@ async def cb_new_promo(call: CallbackQuery, state: FSMContext):
     kb = InlineKeyboardBuilder()
     kb.button(text="❌ Отмена", callback_data="adm:menu")
     await call.message.edit_text(
-        "🎟 <b>Создание промокода (Шаг 1/3)</b>\n\nНапиши название промокода (например: <code>WOLF100</code>):",
+        "🎟 <b>Создание промокода (Шаг 1/3)</b>\\n\\nНапиши название промокода (например: <code>WOLF100</code>):",
         parse_mode="HTML",
         reply_markup=kb.as_markup(),
     )
@@ -533,7 +649,7 @@ async def step_promo_code(message: Message, state: FSMContext):
     kb.adjust(3, 3, 1)
 
     await message.answer(
-        f"🎟 Промокод: <code>{code}</code>\n\n<b>Шаг 2/3:</b> Выбери сколько звёзд он даёт (или напиши своё число в чат):",
+        f"🎟 Промокод: <code>{code}</code>\\n\\n<b>Шаг 2/3:</b> Выбери сколько звёзд он даёт (или напиши своё число в чат):",
         parse_mode="HTML",
         reply_markup=kb.as_markup(),
     )
@@ -561,7 +677,7 @@ async def cb_promo_reward(call: CallbackQuery, state: FSMContext):
     await state.update_data(reward=reward)
     await state.set_state(AdminStates.waiting_promo_uses)
     await call.message.edit_text(
-        f"🎟 Промокод: <code>{data['code']}</code> на <b>{fmt_num(reward)} ⭐️</b>\n\n"
+        f"🎟 Промокод: <code>{data[\'code\']}</code> на <b>{fmt_num(reward)} ⭐️</b>\\n\\n"
         "<b>Шаг 3/3:</b> Сколько человек сможет использовать промокод? (Выбери кнопкой или напиши своё число):",
         parse_mode="HTML",
         reply_markup=promo_uses_kb(),
@@ -582,7 +698,7 @@ async def msg_promo_reward(message: Message, state: FSMContext):
     await state.update_data(reward=reward)
     await state.set_state(AdminStates.waiting_promo_uses)
     await message.answer(
-        f"🎟 Промокод: <code>{data['code']}</code> на <b>{fmt_num(reward)} ⭐️</b>\n\n"
+        f"🎟 Промокод: <code>{data[\'code\']}</code> на <b>{fmt_num(reward)} ⭐️</b>\\n\\n"
         "<b>Шаг 3/3:</b> Сколько человек сможет использовать промокод? (Выбери кнопкой или напиши своё число):",
         parse_mode="HTML",
         reply_markup=promo_uses_kb(),
@@ -609,9 +725,9 @@ async def cb_promo_uses(call: CallbackQuery, state: FSMContext):
 
     uses_text = "♾ Неограниченно" if max_uses == -1 else f"{max_uses} чел."
     await call.message.edit_text(
-        f"✅ <b>Промокод создан!</b>\n\n"
-        f"🔑 Код: <code>{code}</code>\n"
-        f"⭐️ Награда: <b>{fmt_num(reward)} ⭐️</b>\n"
+        f"✅ <b>Промокод создан!</b>\\n\\n"
+        f"🔑 Код: <code>{code}</code>\\n"
+        f"⭐️ Награда: <b>{fmt_num(reward)} ⭐️</b>\\n"
         f"👥 Лимит: <b>{uses_text}</b>",
         parse_mode="HTML",
         reply_markup=admin_main_kb(),
@@ -636,9 +752,9 @@ async def msg_promo_uses(message: Message, state: FSMContext):
 
     uses_text = "♾ Неограниченно" if max_uses == -1 else f"{max_uses} чел."
     await message.answer(
-        f"✅ <b>Промокод создан!</b>\n\n"
-        f"🔑 Код: <code>{code}</code>\n"
-        f"⭐️ Награда: <b>{fmt_num(reward)} ⭐️</b>\n"
+        f"✅ <b>Промокод создан!</b>\\n\\n"
+        f"🔑 Код: <code>{code}</code>\\n"
+        f"⭐️ Награда: <b>{fmt_num(reward)} ⭐️</b>\\n"
         f"👥 Лимит: <b>{uses_text}</b>",
         parse_mode="HTML",
         reply_markup=admin_main_kb(),
@@ -653,14 +769,14 @@ async def cb_list_promos(call: CallbackQuery):
         cur = await db.execute("SELECT code, reward, max_uses, used_count FROM promocodes ORDER BY rowid DESC LIMIT 25")
         rows = await cur.fetchall()
 
-    lines = ["📋 <b>Последние промокоды:</b>\n"]
+    lines = ["📋 <b>Последние промокоды:</b>\\n"]
     for code, reward, max_uses, used in rows:
         lim = "♾" if max_uses == -1 else str(max_uses)
         lines.append(f"• <code>{code}</code> — <b>{fmt_num(reward)} ⭐️</b> ({used}/{lim})")
 
     kb = InlineKeyboardBuilder()
     kb.button(text="⬅️ Назад в админку", callback_data="adm:menu")
-    await call.message.edit_text("\n".join(lines), parse_mode="HTML", reply_markup=kb.as_markup())
+    await call.message.edit_text("\\n".join(lines), parse_mode="HTML", reply_markup=kb.as_markup())
     await call.answer()
 
 
@@ -672,8 +788,8 @@ async def cb_new_rig(call: CallbackQuery, state: FSMContext):
     kb = InlineKeyboardBuilder()
     kb.button(text="❌ Отмена", callback_data="adm:menu")
     await call.message.edit_text(
-        "🎯 <b>Подкрут игроку (Шаг 1/2)</b>\n\n"
-        "Напиши <code>@username</code> игрока в Telegram (или его числовой ID).\n"
+        "🎯 <b>Подкрут игроку (Шаг 1/2)</b>\\n\\n"
+        "Напиши <code>@username</code> игрока в Telegram (или его числовой ID).\\n"
         "<i>Важно: игрок должен хотя бы 1 раз зайти в бота.</i>",
         parse_mode="HTML",
         reply_markup=kb.as_markup(),
@@ -699,7 +815,7 @@ async def step_rig_username(message: Message, state: FSMContext):
 
     if not row:
         await message.answer(
-            f"❌ Игрок <code>@{raw}</code> не найден в базе бота.\n"
+            f"❌ Игрок <code>@{raw}</code> не найден в базе бота.\\n"
             "Пусть он сначала зайдёт в бота, и попробуй снова:",
             parse_mode="HTML",
         )
@@ -718,8 +834,8 @@ async def step_rig_username(message: Message, state: FSMContext):
     kb.adjust(1)
 
     await message.answer(
-        f"🎯 Игрок найден: <b>@{target_uname}</b> (ID: <code>{target_uid}</code>)\n"
-        f"Текущий режим: <code>{cur_mode}</code>\n\n"
+        f"🎯 Игрок найден: <b>@{target_uname}</b> (ID: <code>{target_uid}</code>)\\n"
+        f"Текущий режим: <code>{cur_mode}</code>\\n\\n"
         "<b>Шаг 2/2:</b> Выбери режим подкрута:",
         parse_mode="HTML",
         reply_markup=kb.as_markup(),
@@ -745,10 +861,11 @@ async def cb_set_rig(call: CallbackQuery):
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("UPDATE users SET rig_mode = ? WHERE user_id = ?", (mode, target_uid))
         await db.commit()
+        await save_snapshot(db)
 
     await call.message.edit_text(
-        f"✅ <b>Подкрут применён!</b>\n\n"
-        f"👤 Игрок ID: <code>{target_uid}</code>\n"
+        f"✅ <b>Подкрут применён!</b>\\n\\n"
+        f"👤 Игрок ID: <code>{target_uid}</code>\\n"
         f"🎛 Режим: <b>{mode_names.get(mode, mode)}</b>",
         parse_mode="HTML",
         reply_markup=admin_main_kb(),
@@ -779,11 +896,12 @@ async def success_pay(message: Message):
                 (amount, amount, user_id),
             )
             await db.commit()
+            await save_snapshot(db)
         data = await get_user_data(user_id)
         await message.answer(
-            f"✅ Баланс пополнен на <b>+{amount} ⭐️</b>!\n"
-            f"Текущий баланс: <b>{data['stars']} ⭐️</b>\n"
-            f"Всего пополнено: <b>{data['deposited_stars']} ⭐️</b>",
+            f"✅ Баланс пополнен на <b>+{amount} ⭐️</b>!\\n"
+            f"Текущий баланс: <b>{data[\'stars\']} ⭐️</b>\\n"
+            f"Всего пополнено: <b>{data[\'deposited_stars\']} ⭐️</b>",
             parse_mode="HTML",
         )
 
@@ -800,7 +918,7 @@ APP_HTML = """<!DOCTYPE html>
     box-sizing: border-box;
     margin: 0;
     padding: 0;
-    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, \'Segoe UI\', Roboto, sans-serif;
     user-select: none;
     -webkit-tap-highlight-color: transparent;
   }
@@ -958,7 +1076,7 @@ APP_HTML = """<!DOCTYPE html>
   .scale-left { left: 9px; top: 50%; transform: translateY(-50%); }
   .scale-right { right: 9px; top: 50%; transform: translateY(-50%); }
 
-  /* Кольцо шанса: центр зеленой дуги находится внизу (на 180 град от верха) */
+  /* Зелёная зона шанса всегда снизу (центр на 180 град от верха) */
   .wheel-ring {
     position: absolute;
     inset: 16px;
@@ -998,7 +1116,7 @@ APP_HTML = """<!DOCTYPE html>
     transform: rotate(0deg);
     pointer-events: none;
   }
-  /* Стрелка внизу указывает вверх в зелёную дугу снизу */
+  /* Стрелка внизу: при 0 deg указывает ровно вниз/в зелёную зону снизу */
   .bottom-pointer {
     position: absolute;
     bottom: -3px;
@@ -1575,13 +1693,13 @@ APP_HTML = """<!DOCTYPE html>
 
     <div class="presets-card">
       <div class="presets-row">
-        <button class="preset-btn" id="preset-x2" onclick="selectPreset('mult', 2)">x2</button>
-        <button class="preset-btn" id="preset-x4" onclick="selectPreset('mult', 4)">x4</button>
-        <button class="preset-btn" id="preset-x5" onclick="selectPreset('mult', 5)">x5</button>
-        <button class="preset-btn" id="preset-x8" onclick="selectPreset('mult', 8)">x8</button>
-        <button class="preset-btn" id="preset-30" onclick="selectPreset('chance', 30)">30%</button>
-        <button class="preset-btn" id="preset-50" onclick="selectPreset('chance', 50)">50%</button>
-        <button class="preset-btn" id="preset-75" onclick="selectPreset('chance', 75)">75%</button>
+        <button class="preset-btn" id="preset-x2" onclick="selectPreset(\'mult\', 2)">x2</button>
+        <button class="preset-btn" id="preset-x4" onclick="selectPreset(\'mult\', 4)">x4</button>
+        <button class="preset-btn" id="preset-x5" onclick="selectPreset(\'mult\', 5)">x5</button>
+        <button class="preset-btn" id="preset-x8" onclick="selectPreset(\'mult\', 8)">x8</button>
+        <button class="preset-btn" id="preset-30" onclick="selectPreset(\'chance\', 30)">30%</button>
+        <button class="preset-btn" id="preset-50" onclick="selectPreset(\'chance\', 50)">50%</button>
+        <button class="preset-btn" id="preset-75" onclick="selectPreset(\'chance\', 75)">75%</button>
       </div>
       <div class="preset-hint" id="presetHint">Нажми x2–x8 или % — цель подберётся сама</div>
     </div>
@@ -1589,15 +1707,15 @@ APP_HTML = """<!DOCTYPE html>
     <button class="btn-upgrade" id="upgBtn" onclick="runUpgrade()" disabled>⚡ ВЫБЕРИ ПРЕДМЕТ И ЦЕЛЬ</button>
 
     <div class="tabs-bar">
-      <button class="tab-btn active" id="tab-inv" onclick="switchTab('inv')">🎒 Инвентарь (<span id="invBadge">0</span>)</button>
-      <button class="tab-btn" id="tab-target" onclick="switchTab('target')">🎯 Цель</button>
-      <button class="tab-btn" id="tab-shop" onclick="switchTab('shop')">🛒 Магазин</button>
+      <button class="tab-btn active" id="tab-inv" onclick="switchTab(\'inv\')">🎒 Инвентарь (<span id="invBadge">0</span>)</button>
+      <button class="tab-btn" id="tab-target" onclick="switchTab(\'target\')">🎯 Цель</button>
+      <button class="tab-btn" id="tab-shop" onclick="switchTab(\'shop\')">🛒 Магазин</button>
     </div>
 
     <div class="filter-pills" id="subFilterBar" style="display:none;">
-      <button class="f-pill active" id="flt-all" onclick="setSubFilter('all')">ВСЕ</button>
-      <button class="f-pill" id="flt-std" onclick="setSubFilter('std')">🎁 ОБЫЧНЫЕ (15–100 ⭐️)</button>
-      <button class="f-pill" id="flt-nft" onclick="setSubFilter('nft')">💎 NFT ПОДАРКИ</button>
+      <button class="f-pill active" id="flt-all" onclick="setSubFilter(\'all\')">ВСЕ</button>
+      <button class="f-pill" id="flt-std" onclick="setSubFilter(\'std\')">🎁 ОБЫЧНЫЕ (15–100 ⭐️)</button>
+      <button class="f-pill" id="flt-nft" onclick="setSubFilter(\'nft\')">💎 NFT ПОДАРКИ</button>
     </div>
 
     <div class="panel">
@@ -1689,7 +1807,7 @@ tg.expand();
 
 const tgUser = tg.initDataUnsafe?.user || { id: 999999, first_name: "Игрок", username: "" };
 const refUrl = `https://t.me/UpgraderGiftGame_bot?start=ref_${tgUser.id}`;
-const STORAGE_KEY = `upg_v2_${tgUser.id}`;
+const STORAGE_KEY = `upg_v3_${tgUser.id}`;
 
 document.getElementById("profFullName").innerText = [tgUser.first_name, tgUser.last_name].filter(Boolean).join(" ") || "Игрок";
 document.getElementById("profUsername").innerText = tgUser.username ? `@${tgUser.username}` : "Без юзернейма";
@@ -1738,7 +1856,7 @@ const NFT_GIFTS = [
   { id: "iongem", name: "ION GEM", price: 24000, isNft: true, emoji: "🔮", img: giftImg("iongem") },
   { id: "scaredcat", name: "SCARED CAT", price: 38000, isNft: true, emoji: "🐈‍⬛", img: giftImg("scaredcat") },
   { id: "preciouspeach", name: "PRECIOUS PEACH", price: 55000, isNft: true, emoji: "🍑", img: giftImg("preciouspeach") },
-  { id: "durovscap", name: "DUROV'S CAP", price: 70000, isNft: true, emoji: "🧢", img: giftImg("durovscap") },
+  { id: "durovscap", name: "DUROV\'S CAP", price: 70000, isNft: true, emoji: "🧢", img: giftImg("durovscap") },
   { id: "plushpepe", name: "PLUSH PEPE", price: 95000, isNft: true, emoji: "🐸", img: giftImg("plushpepe") }
 ];
 
@@ -1754,7 +1872,6 @@ const PRESET_DEFS = [
   { key: "75", type: "chance", val: 75 }
 ];
 
-// Стартовое состояние: инвентарь пустой, звёзд 0
 let state = {
   stars: 0,
   depositedStars: 0,
@@ -1789,9 +1906,9 @@ function renderMedia(item, isSlot = false) {
   const src = resolveGiftSrc(item);
   const fbEmoji = item.emoji || "🎁";
   if (src) {
-    return `<img class="cutout-img" src="${src}" alt="${item.name || 'gift'}" onerror="this.outerHTML='<div class=\\'${isSlot ? 'slot-emoji' : 'card-emoji'}\\'>${fbEmoji}</div>'">`;
+    return `<img class="cutout-img" src="${src}" alt="${item.name || \'gift\'}" onerror="this.outerHTML=\'<div class=\\\\\'${isSlot ? \'slot-emoji\' : \'card-emoji\'}\\\\\'>${fbEmoji}</div>\'">`;
   }
-  return `<div class="${isSlot ? 'slot-emoji' : 'card-emoji'}">${fbEmoji}</div>`;
+  return `<div class="${isSlot ? \'slot-emoji\' : \'card-emoji\'}">${fbEmoji}</div>`;
 }
 
 function notify(text) {
@@ -1822,19 +1939,21 @@ function buyCustomStars() {
 
 function saveLocalBackup() {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({
+    const payload = {
       stars: state.stars,
       depositedStars: state.depositedStars,
       inventory: state.inventory,
       referrals: state.referrals,
       lastDailySpin: state.lastDailySpin
-    }));
+    };
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    localStorage.setItem("upg_v2_" + tgUser.id, JSON.stringify(payload));
   } catch (e) {}
 }
 
 function loadLocalBackup() {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem("upg_v2_" + tgUser.id);
     if (!raw) return null;
     return JSON.parse(raw);
   } catch (e) {
@@ -1861,15 +1980,17 @@ async function loadState() {
         await saveState(false, state.depositedStars);
       }
     } else {
-      state.stars = d.stars || 0;
-      state.depositedStars = d.deposited_stars || 0;
-      state.inventory = Array.isArray(d.inventory) ? d.inventory : [];
-      state.lastDailySpin = d.last_daily_spin || (backup?.lastDailySpin || 0);
-      state.dailyCd = d.daily_cd || (state.lastDailySpin > 0 ? Math.max(0, 86400 - (nowSec - state.lastDailySpin)) : 0);
+      state.stars = Math.max(Number(d.stars || 0), Number(backup?.stars || 0));
+      state.depositedStars = Math.max(Number(d.deposited_stars || 0), Number(backup?.depositedStars || 0));
+      const srvInv = Array.isArray(d.inventory) ? d.inventory : [];
+      const bkpInv = Array.isArray(backup?.inventory) ? backup.inventory : [];
+      state.inventory = srvInv.length >= bkpInv.length ? srvInv : bkpInv;
+      state.lastDailySpin = Math.max(Number(d.last_daily_spin || 0), Number(backup?.lastDailySpin || 0));
+      state.dailyCd = state.lastDailySpin > 0 ? Math.max(0, 86400 - (nowSec - state.lastDailySpin)) : 0;
       saveLocalBackup();
     }
 
-    state.referrals = typeof d.referrals === "number" ? d.referrals : (backup?.referrals || 0);
+    state.referrals = Math.max(Number(d.referrals || 0), Number(backup?.referrals || 0));
     if (state.selectedInvIdx >= state.inventory.length) state.selectedInvIdx = 0;
     autoFixTargetIfNeeded();
     refreshAll();
@@ -1904,11 +2025,11 @@ async function saveState(dailyUsed = false, addedDeposit = 0) {
       })
     });
     const d = await res.json();
-    if (typeof d.referrals === "number") state.referrals = d.referrals;
-    if (typeof d.deposited_stars === "number") state.depositedStars = d.deposited_stars;
+    if (typeof d.referrals === "number") state.referrals = Math.max(state.referrals, d.referrals);
+    if (typeof d.deposited_stars === "number") state.depositedStars = Math.max(state.depositedStars, d.deposited_stars);
     if (typeof d.stars === "number") state.stars = d.stars;
     if (typeof d.last_daily_spin === "number" && d.last_daily_spin > 0) {
-      state.lastDailySpin = d.last_daily_spin;
+      state.lastDailySpin = Math.max(state.lastDailySpin, d.last_daily_spin);
       const nowSec = Math.floor(Date.now() / 1000);
       state.dailyCd = Math.max(0, 86400 - (nowSec - state.lastDailySpin));
     }
@@ -2153,7 +2274,6 @@ function updateWithdrawBanner() {
 }
 
 // Зелёная дуга центрирована внизу (180 deg от верха).
-// При 100% — полное кольцо.
 function renderBottomArc(chancePct) {
   const ring = document.getElementById("wheelRing");
   if (!ring || chancePct <= 0) {
@@ -2279,13 +2399,13 @@ function renderGrid() {
       grid.innerHTML = `
         <div style="grid-column:span 3;text-align:center;padding:18px 8px;">
           <div style="font-size:12px;color:#94a3b8;margin-bottom:10px;">Инвентарь пуст</div>
-          <button class="buy-mini-btn" style="padding:10px;font-size:11px;" onclick="switchTab('shop')">ПЕРЕЙТИ В МАГАЗИН 🛒</button>
+          <button class="buy-mini-btn" style="padding:10px;font-size:11px;" onclick="switchTab(\'shop\')">ПЕРЕЙТИ В МАГАЗИН 🛒</button>
         </div>
       `;
     } else {
       grid.innerHTML = state.inventory.map((item, idx) => `
-        <div class="gift-card ${item.isNft ? 'nft-border' : ''} ${idx === state.selectedInvIdx ? 'selected' : ''}" onclick="selectInv(${idx})">
-          ${item.isNft ? '<div class="nft-tag">NFT</div>' : ''}
+        <div class="gift-card ${item.isNft ? \'nft-border\' : \'\'} ${idx === state.selectedInvIdx ? \'selected\' : \'\'}" onclick="selectInv(${idx})">
+          ${item.isNft ? \'<div class="nft-tag">NFT</div>\' : \'\'}
           ${renderMedia(item)}
           <div class="g-name">${item.name}</div>
           <div class="g-price">${item.price} ⭐️</div>
@@ -2300,8 +2420,8 @@ function renderGrid() {
     grid.innerHTML = list.map(g => {
       const tooCheap = invItem && g.price <= invItem.price;
       return `
-        <div class="gift-card ${g.isNft ? 'nft-border' : ''} ${g.id === state.selectedTargetId && !state.presetImpossible ? 'selected-target' : ''} ${tooCheap ? 'invalid-target' : ''}" onclick="selectTarget('${g.id}')">
-          ${g.isNft ? '<div class="nft-tag">NFT</div>' : ''}
+        <div class="gift-card ${g.isNft ? \'nft-border\' : \'\'} ${g.id === state.selectedTargetId && !state.presetImpossible ? \'selected-target\' : \'\'} ${tooCheap ? \'invalid-target\' : \'\'}" onclick="selectTarget(\'${g.id}\')">
+          ${g.isNft ? \'<div class="nft-tag">NFT</div>\' : \'\'}
           ${renderMedia(g)}
           <div class="g-name">${g.name}</div>
           <div class="g-price">${g.price} ⭐️</div>
@@ -2311,8 +2431,8 @@ function renderGrid() {
   } else if (state.activeTab === "shop") {
     const list = getFilteredList();
     grid.innerHTML = list.map(g => `
-      <div class="gift-card ${g.isNft ? 'nft-border' : ''}" onclick="buyGift('${g.id}')">
-        ${g.isNft ? '<div class="nft-tag">NFT</div>' : ''}
+      <div class="gift-card ${g.isNft ? \'nft-border\' : \'\'}" onclick="buyGift(\'${g.id}\')">
+        ${g.isNft ? \'<div class="nft-tag">NFT</div>\' : \'\'}
         ${renderMedia(g)}
         <div class="g-name">${g.name}</div>
         <div class="g-price">${g.price} ⭐️</div>
@@ -2326,8 +2446,8 @@ function renderGrid() {
     profGrid.innerHTML = `<div style="grid-column:span 3;text-align:center;font-size:12px;color:#94a3b8;padding:12px;">Инвентарь пуст</div>`;
   } else {
     profGrid.innerHTML = state.inventory.map((item, idx) => `
-      <div class="gift-card ${item.isNft ? 'nft-border' : ''}">
-        ${item.isNft ? '<div class="nft-tag">NFT</div>' : ''}
+      <div class="gift-card ${item.isNft ? \'nft-border\' : \'\'}">
+        ${item.isNft ? \'<div class="nft-tag">NFT</div>\' : \'\'}
         ${renderMedia(item)}
         <div class="g-name">${item.name}</div>
         <div class="g-price">${item.price} ⭐️</div>
@@ -2460,9 +2580,6 @@ function sellGift(idx) {
   saveState();
 }
 
-// Стрелка внизу: 0 deg = ровно снизу (на зелёной дуге).
-// Если выигрыш — стрелка останавливается в пределах зелёной дуги снизу (-winHalfDeg .. +winHalfDeg).
-// Если проигрыш — стрелка останавливается вне зелёной дуги снизу.
 async function runUpgrade() {
   if (state.spinning || state.upgradingLock || state.presetImpossible) return;
   const invItem = getSelectedInvItem();
@@ -2727,6 +2844,7 @@ async def api_set_state(request):
                 )
                 await sync_referrals_count(db, ref_uid)
         await db.commit()
+        await save_snapshot(db)
 
     updated = await get_user_data(uid)
     return web.json_response({
@@ -2786,6 +2904,7 @@ async def api_upgrade(request):
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("UPDATE users SET inventory = ? WHERE user_id = ?", (json.dumps(inv), uid))
         await db.commit()
+        await save_snapshot(db)
 
     return web.json_response({"ok": True, "win": is_win, "inventory": inv})
 
@@ -2816,6 +2935,7 @@ async def api_promo(request):
         await db.execute("UPDATE promocodes SET used_count = used_count + 1 WHERE code = ?", (code,))
         await db.execute("UPDATE users SET stars = ROUND(stars + ?, 2) WHERE user_id = ?", (reward, uid))
         await db.commit()
+        await save_snapshot(db)
 
         cur3 = await db.execute("SELECT stars FROM users WHERE user_id = ?", (uid,))
         new_stars = round(float((await cur3.fetchone())[0]), 2)
@@ -2846,7 +2966,7 @@ async def api_withdraw(request):
             parts.append(f"пополнить баланс ещё на {dep_str} ⭐️")
         return web.json_response({
             "ok": False,
-            "error": f"Для вывода нужно: {' и '.join(parts)}"
+            "error": f"Для вывода нужно: {\' и \'.join(parts)}"
         })
 
     if not (0 <= inv_idx < len(inv)):
@@ -2892,7 +3012,7 @@ async def api_withdraw(request):
                     chat_id=ADMIN_CHAT_ID,
                     text=(
                         f"⚠️ На боте нет звёзд, и он не может выдать <b>{user_label}</b> "
-                        f"подарок <b>{gname}</b> ({gprice} ⭐️).\n"
+                        f"подарок <b>{gname}</b> ({gprice} ⭐️).\\n"
                         f"Причина: <code>{e}</code>"
                     ),
                     parse_mode="HTML",
@@ -2908,6 +3028,7 @@ async def api_withdraw(request):
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("UPDATE users SET inventory = ? WHERE user_id = ?", (json.dumps(inv), uid))
         await db.commit()
+        await save_snapshot(db)
 
     try:
         await bot.send_message(
@@ -2965,3 +3086,9 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+'''
+
+with open("bot.py", "w", encoding="utf-8") as f:
+    f.write(code_str)
+
+print("Saved updated bot.py successfully, size:", len(code_str))
