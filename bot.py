@@ -37,7 +37,8 @@ bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
 ADMIN_CHAT_ID = int(os.getenv("ADMIN_ID", "0"))
 
-TELEGRAM_GIFT_IDS: dict[tuple[str, int], str] = {}
+# Обычные подарки Telegram: star_count -> список gift_id
+REGULAR_GIFTS_BY_STARS: dict[int, list[str]] = {}
 
 INITIAL_PROMOS = [
     ("SNOW15", 15, 50),
@@ -83,14 +84,29 @@ def is_admin_check(user_id: int, username: str = "") -> bool:
 async def refresh_telegram_gifts():
     try:
         res = await bot.get_available_gifts()
-        TELEGRAM_GIFT_IDS.clear()
+        by_stars: dict[int, list[str]] = {}
         for g in res.gifts:
-            emoji = getattr(g.sticker, "emoji", "") or ""
+            total_cnt = getattr(g, "total_count", None)
+            rem_cnt = getattr(g, "remaining_count", None)
+            if total_cnt is not None or rem_cnt is not None:
+                continue
             stars = int(g.star_count)
-            if emoji:
-                TELEGRAM_GIFT_IDS[(emoji, stars)] = g.id
+            by_stars.setdefault(stars, []).append(g.id)
+        REGULAR_GIFTS_BY_STARS.clear()
+        REGULAR_GIFTS_BY_STARS.update(by_stars)
+        logging.info(f"Загружены обычные подарки по ценам: { {k: len(v) for k, v in REGULAR_GIFTS_BY_STARS.items()} }")
     except Exception as e:
         logging.error(f"Ошибка загрузки подарков Telegram API: {e}")
+
+
+def pick_regular_gift_id(price: int) -> str | None:
+    if price in REGULAR_GIFTS_BY_STARS and REGULAR_GIFTS_BY_STARS[price]:
+        return random.choice(REGULAR_GIFTS_BY_STARS[price])
+    candidates = [(s, ids) for s, ids in REGULAR_GIFTS_BY_STARS.items() if s <= price and ids]
+    if not candidates:
+        return None
+    best_stars, best_ids = max(candidates, key=lambda x: x[0])
+    return random.choice(best_ids)
 
 
 async def init_db():
@@ -1923,7 +1939,7 @@ function updateWithdrawBanner() {
   const banner = document.getElementById("withdrawReqBanner");
   if (!banner) return;
   if (needRefs === 0 && needDep === 0) {
-    banner.innerHTML = `✅ <b>Условия вывода выполнены:</b> друзей приглашено <b>${state.referrals}/4</b>, пополнено <b>${state.depositedStars}/25 ⭐️</b>.`;
+    banner.innerHTML = `✅ <b>Условия вывода выполнены:</b> друзей приглашено <b>${state.referrals}/4</b>, пополнено <b>${state.depositedStars}/25 ⭐️</b>. Бот выдаст обычный подарок сам.`;
   } else {
     const parts = [];
     if (needRefs > 0) parts.push(`пригласить ещё <b>${needRefs}</b> друг(а/ей) после фри-спина`);
@@ -2132,7 +2148,7 @@ async function withdrawGift(idx) {
     });
     const d = await res.json();
     if (!d.ok) {
-      notify(d.error || "Условия вывода не выполнены");
+      notify(d.error || "На боте нет звёзд для выдачи подарка");
       return;
     }
     if (Array.isArray(d.inventory)) {
@@ -2144,13 +2160,9 @@ async function withdrawGift(idx) {
     autoFixTargetIfNeeded();
     saveLocalBackup();
     refreshAll();
-    if (d.sent) {
-      notify(`✅ Подарок ${item.name} отправлен тебе в чат с ботом!`);
-    } else {
-      notify(`📤 Заявка на вывод ${item.name} принята!`);
-    }
+    notify(`✅ Бот отправил обычный подарок ${item.name} тебе в Telegram!`);
   } catch (e) {
-    notify("Ошибка при отправке заявки на вывод");
+    notify("Ошибка при отправке подарка");
   } finally {
     state.upgradingLock = false;
   }
@@ -2606,10 +2618,11 @@ async def api_promo(request):
 async def api_withdraw(request):
     body = await request.json()
     uid = int(body.get("user_id", 0))
-    uname = body.get("username", "Игрок")
+    raw_uname = str(body.get("username", "")).strip().lstrip("@")
+    user_label = f"@{raw_uname}" if raw_uname else f"ID {uid}"
     inv_idx = int(body.get("inv_idx", -1))
 
-    data = await get_user_data(uid)
+    data = await get_user_data(uid, username=raw_uname)
     inv = data["inventory"]
     refs = data["referrals"]
     dep = data["deposited_stars"]
@@ -2631,61 +2644,73 @@ async def api_withdraw(request):
     if not (0 <= inv_idx < len(inv)):
         return web.json_response({"ok": False, "error": "Подарок не найден в инвентаре"})
 
-    item = inv.pop(inv_idx)
+    item = inv[inv_idx]
     gname = item.get("name", "Подарок")
-    gprice = int(item.get("price", 0))
-    gemoji = item.get("emoji", "🎁")
+    gprice = int(round(float(item.get("price", 0))))
 
+    if not REGULAR_GIFTS_BY_STARS:
+        await refresh_telegram_gifts()
+
+    gift_id = pick_regular_gift_id(gprice)
+    if not gift_id or uid <= 0:
+        if ADMIN_CHAT_ID:
+            try:
+                await bot.send_message(
+                    chat_id=ADMIN_CHAT_ID,
+                    text=(
+                        f"⚠️ На боте нет звёзд или подходящего обычного подарка, "
+                        f"и он не может выдать <b>{user_label}</b> подарок <b>{gname}</b> ({gprice} ⭐️)."
+                    ),
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+        return web.json_response({
+            "ok": False,
+            "error": "На боте нет звёзд для выдачи подарка"
+        })
+
+    try:
+        await bot.send_gift(
+            user_id=uid,
+            gift_id=gift_id,
+            text="🎁 Ваш обычный подарок из UpgraderGift!",
+        )
+    except Exception as e:
+        logging.warning(f"Не удалось выдать подарок {gname} для {user_label}: {e}")
+        if ADMIN_CHAT_ID:
+            try:
+                await bot.send_message(
+                    chat_id=ADMIN_CHAT_ID,
+                    text=(
+                        f"⚠️ На боте нет звёзд, и он не может выдать <b>{user_label}</b> "
+                        f"подарок <b>{gname}</b> ({gprice} ⭐️).\n"
+                        f"Причина: <code>{e}</code>"
+                    ),
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+        return web.json_response({
+            "ok": False,
+            "error": "На боте нет звёзд для выдачи подарка"
+        })
+
+    inv.pop(inv_idx)
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("UPDATE users SET inventory = ? WHERE user_id = ?", (json.dumps(inv), uid))
         await db.commit()
 
-    if not TELEGRAM_GIFT_IDS:
-        await refresh_telegram_gifts()
+    try:
+        await bot.send_message(
+            chat_id=uid,
+            text=f"🎁 Бот отправил вам обычный подарок за <b>{gname}</b> ({gprice} ⭐️)!",
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
 
-    real_gift_id = TELEGRAM_GIFT_IDS.get((gemoji, gprice))
-    sent_ok = False
-    fail_reason = ""
-
-    if real_gift_id and uid > 0:
-        try:
-            await bot.send_gift(
-                user_id=uid,
-                gift_id=real_gift_id,
-                text="🎁 Ваш подарок из UpgraderGift!",
-            )
-            sent_ok = True
-        except Exception as e:
-            fail_reason = str(e)
-            logging.warning(f"Не удалось авто-отправить подарок {gname} для {uid}: {e}")
-
-    if sent_ok:
-        try:
-            await bot.send_message(
-                chat_id=uid,
-                text=f"🎁 Подарок <b>{gname}</b> ({gprice} ⭐️) успешно отправлен на ваш аккаунт Telegram!",
-                parse_mode="HTML",
-            )
-        except Exception:
-            pass
-    elif ADMIN_CHAT_ID:
-        try:
-            await bot.send_message(
-                chat_id=ADMIN_CHAT_ID,
-                text=(
-                    f"📤 <b>ЗАЯВКА НА РУЧНОЙ ВЫВОД ПОДАРКА</b>\n\n"
-                    f"👤 Игрок: @{uname} (ID: <code>{uid}</code>)\n"
-                    f"👥 Рефералов (с фри-спином): <b>{refs}</b>\n"
-                    f"💳 Пополнено звёзд: <b>{dep} ⭐️</b>\n"
-                    f"🎁 Подарок: <b>{gname}</b> ({gprice} ⭐️)\n"
-                    f"ℹ️ Причина авто-отправки: <code>{fail_reason or 'нужен ручной перевод'}</code>"
-                ),
-                parse_mode="HTML",
-            )
-        except Exception:
-            pass
-
-    return web.json_response({"ok": True, "sent": sent_ok, "inventory": inv})
+    return web.json_response({"ok": True, "sent": True, "inventory": inv})
 
 
 async def api_invoice(request):
