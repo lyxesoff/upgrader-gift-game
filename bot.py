@@ -4,7 +4,8 @@ import logging
 import os
 import random
 import time
-from aiohttp import web, ClientSession, ClientTimeout
+import aiosqlite
+from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, CommandObject, Command
 from aiogram.fsm.context import FSMContext
@@ -20,19 +21,11 @@ from aiogram.types import (
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9046903041:AAEzqkR1iKykzHv0RP9YndcAiulX4sMzYC0")
-BOT_USERNAME = os.getenv("BOT_USERNAME", "UpgraderGiftGame_bot")
-WEBAPP_URL = os.getenv("WEBAPP_URL", "https://upgrader-gift-game.onrender.com")
-ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "huylop")
-
-SUPABASE_URL = os.getenv("SUPABASE_URL", "https://snwwvxdspzjgvdqtrnql.supabase.co").rstrip("/")
-SUPABASE_KEY = (
-    os.getenv("SUPABASE_KEY", "")
-    or os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
-    or os.getenv("SUPABASE_ANON_KEY", "")
-    or os.getenv("SUPABASE_SECRET_KEY", "")
-    or os.getenv("SUPABASE_PUBLISHABLE_KEY", "")
-)
+BOT_TOKEN = "9046903041:AAEzqkR1iKykzHv0RP9YndcAiulX4sMzYC0"
+BOT_USERNAME = "UpgraderGiftGame_bot"
+WEBAPP_URL = "https://upgrader-gift-game.onrender.com"
+ADMIN_USERNAME = "huylop"
+DB_PATH = "upgrader.db"
 
 WITHDRAW_MIN_REFERRALS = 4
 WITHDRAW_MIN_DEPOSIT = 25.0
@@ -43,6 +36,7 @@ bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
 ADMIN_CHAT_ID = int(os.getenv("ADMIN_ID", "0"))
 
+# Обычные подарки Telegram: star_count -> список gift_id
 REGULAR_GIFTS_BY_STARS: dict[int, list[str]] = {}
 
 INITIAL_PROMOS = [
@@ -67,98 +61,6 @@ INITIAL_PROMOS = [
     ("KING100", 100, 5),
     ("LEGEND100", 100, 5),
 ]
-
-
-class SupabaseStore:
-    def __init__(self, url: str, key: str):
-        self.url = url.rstrip("/")
-        self.key = key.strip()
-        self.enabled = bool(self.url and self.key)
-        if not self.enabled:
-            logging.warning("SUPABASE_URL или SUPABASE_KEY не заданы! Добавь их в Environment Variables на хостинге.")
-
-    def _headers(self, prefer: str = "") -> dict[str, str]:
-        h = {
-            "apikey": self.key,
-            "Authorization": f"Bearer {self.key}",
-            "Content-Type": "application/json",
-        }
-        if prefer:
-            h["Prefer"] = prefer
-        return h
-
-    async def select(self, table: str, params: dict[str, str] | None = None) -> list[dict]:
-        if not self.enabled:
-            return []
-        endpoint = f"{self.url}/rest/v1/{table}"
-        timeout = ClientTimeout(total=15)
-        async with ClientSession(timeout=timeout) as session:
-            async with session.get(endpoint, headers=self._headers(), params=params or {}) as resp:
-                if resp.status >= 400:
-                    txt = await resp.text()
-                    raise RuntimeError(f"Supabase SELECT {table} [{resp.status}]: {txt}")
-                data = await resp.json()
-                return data if isinstance(data, list) else []
-
-    async def insert(self, table: str, payload: dict | list[dict], upsert: bool = False, on_conflict: str = "") -> list[dict]:
-        if not self.enabled:
-            return []
-        prefer = "return=representation"
-        params: dict[str, str] = {}
-        if upsert:
-            prefer += ",resolution=merge-duplicates"
-            if on_conflict:
-                params["on_conflict"] = on_conflict
-        else:
-            prefer += ",resolution=ignore-duplicates"
-        endpoint = f"{self.url}/rest/v1/{table}"
-        timeout = ClientTimeout(total=15)
-        async with ClientSession(timeout=timeout) as session:
-            async with session.post(endpoint, headers=self._headers(prefer), params=params, json=payload) as resp:
-                if resp.status >= 400:
-                    txt = await resp.text()
-                    raise RuntimeError(f"Supabase INSERT {table} [{resp.status}]: {txt}")
-                try:
-                    data = await resp.json()
-                    return data if isinstance(data, list) else []
-                except Exception:
-                    return []
-
-    async def patch(self, table: str, filters: dict[str, str], values: dict) -> list[dict]:
-        if not self.enabled:
-            return []
-        endpoint = f"{self.url}/rest/v1/{table}"
-        timeout = ClientTimeout(total=15)
-        async with ClientSession(timeout=timeout) as session:
-            async with session.patch(
-                endpoint,
-                headers=self._headers("return=representation"),
-                params=filters,
-                json=values,
-            ) as resp:
-                if resp.status >= 400:
-                    txt = await resp.text()
-                    raise RuntimeError(f"Supabase PATCH {table} [{resp.status}]: {txt}")
-                try:
-                    data = await resp.json()
-                    return data if isinstance(data, list) else []
-                except Exception:
-                    return []
-
-
-sb = SupabaseStore(SUPABASE_URL, SUPABASE_KEY)
-
-
-def _parse_inventory(raw_inv) -> list:
-    if isinstance(raw_inv, list):
-        return raw_inv
-    if isinstance(raw_inv, str) and raw_inv.strip():
-        try:
-            parsed = json.loads(raw_inv)
-            return parsed if isinstance(parsed, list) else []
-        except Exception:
-            return []
-    return []
 
 
 class AdminStates(StatesGroup):
@@ -206,111 +108,128 @@ def pick_regular_gift_id(price: int) -> str | None:
     return random.choice(best_ids)
 
 
-async def sync_referrals_count(user_id: int) -> int:
-    rows = await sb.select(
-        "users",
-        {
-            "select": "user_id",
-            "referrer_id": f"eq.{int(user_id)}",
-            "ref_counted": "eq.1",
-        },
-    )
-    actual_refs = len(rows)
-    await sb.patch("users", {"user_id": f"eq.{int(user_id)}"}, {"referrals_count": actual_refs})
-    return actual_refs
-
-
 async def init_db():
-    if not sb.enabled:
-        logging.warning("Пропускаем инициализацию Supabase: не заданы SUPABASE_URL и SUPABASE_KEY.")
-        return
-    try:
-        existing_promos = await sb.select("promocodes", {"select": "code"})
-        existing_codes = {str(r.get("code", "")).upper() for r in existing_promos}
-        to_insert = [
-            {"code": code, "reward": reward, "max_uses": max_uses, "used_count": 0}
-            for code, reward, max_uses in INITIAL_PROMOS
-            if code.upper() not in existing_codes
-        ]
-        if to_insert:
-            await sb.insert("promocodes", to_insert, upsert=False)
-        logging.info("Supabase подключён и готов к работе.")
-    except Exception as e:
-        logging.error(f"Ошибка подключения к Supabase при старте: {e}")
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT NOT NULL DEFAULT '',
+                stars REAL NOT NULL DEFAULT 0,
+                deposited_stars REAL NOT NULL DEFAULT 0,
+                inventory TEXT NOT NULL DEFAULT '[]',
+                referrer_id INTEGER DEFAULT NULL,
+                ref_counted INTEGER NOT NULL DEFAULT 0,
+                referrals_count INTEGER NOT NULL DEFAULT 0,
+                last_daily_spin INTEGER NOT NULL DEFAULT 0,
+                rig_mode TEXT NOT NULL DEFAULT 'normal'
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS promocodes (
+                code TEXT PRIMARY KEY,
+                reward REAL NOT NULL,
+                max_uses INTEGER NOT NULL,
+                used_count INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS promo_activations (
+                user_id INTEGER NOT NULL,
+                code TEXT NOT NULL,
+                PRIMARY KEY (user_id, code)
+            )
+            """
+        )
+        for col_sql in [
+            "ALTER TABLE users ADD COLUMN username TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE users ADD COLUMN deposited_stars REAL NOT NULL DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN inventory TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE users ADD COLUMN referrer_id INTEGER DEFAULT NULL",
+            "ALTER TABLE users ADD COLUMN ref_counted INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN referrals_count INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN last_daily_spin INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN rig_mode TEXT NOT NULL DEFAULT 'normal'",
+        ]:
+            try:
+                await db.execute(col_sql)
+            except Exception:
+                pass
+
+        for code, reward, max_uses in INITIAL_PROMOS:
+            await db.execute(
+                "INSERT OR IGNORE INTO promocodes (code, reward, max_uses, used_count) VALUES (?, ?, ?, 0)",
+                (code, reward, max_uses),
+            )
+        await db.commit()
 
 
 async def get_user_data(user_id: int, username: str = "", ref_id: int | None = None) -> dict:
-    uid = int(user_id)
     clean_uname = username.lstrip("@").lower() if username else ""
-    rows = await sb.select(
-        "users",
-        {
-            "select": "user_id,username,stars,deposited_stars,inventory,referrer_id,ref_counted,referrals_count,last_daily_spin,rig_mode",
-            "user_id": f"eq.{uid}",
-        },
-    )
-    if not rows:
-        valid_ref = None
-        if ref_id and int(ref_id) != uid:
-            ref_rows = await sb.select("users", {"select": "user_id", "user_id": f"eq.{int(ref_id)}"})
-            if ref_rows:
-                valid_ref = int(ref_id)
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            """
+            SELECT stars, inventory, referrals_count, last_daily_spin, rig_mode,
+                   username, deposited_stars, referrer_id, ref_counted
+            FROM users WHERE user_id = ?
+            """,
+            (user_id,),
+        )
+        row = await cur.fetchone()
+        if not row:
+            valid_ref = ref_id if (ref_id and ref_id != user_id) else None
+            if valid_ref:
+                ref_cur = await db.execute("SELECT 1 FROM users WHERE user_id = ?", (valid_ref,))
+                if not await ref_cur.fetchone():
+                    valid_ref = None
+            await db.execute(
+                """
+                INSERT INTO users (
+                    user_id, username, stars, deposited_stars, inventory,
+                    referrer_id, ref_counted, referrals_count, last_daily_spin, rig_mode
+                )
+                VALUES (?, ?, 0, 0, '[]', ?, 0, 0, 0, 'normal')
+                """,
+                (user_id, clean_uname, valid_ref),
+            )
+            await db.commit()
+            return {
+                "is_new": True,
+                "stars": 0.0,
+                "deposited_stars": 0.0,
+                "inventory": [],
+                "referrals": 0,
+                "ref_pending_spin": bool(valid_ref),
+                "daily_cd": 0,
+                "rig_mode": "normal",
+            }
 
-        new_row = {
-            "user_id": uid,
-            "username": clean_uname,
-            "stars": 0,
-            "deposited_stars": 0,
-            "inventory": [],
-            "referrer_id": valid_ref,
-            "ref_counted": 0,
-            "referrals_count": 0,
-            "last_daily_spin": 0,
-            "rig_mode": "normal",
-        }
-        await sb.insert("users", new_row, upsert=False)
+        if clean_uname and clean_uname != (row[5] or ""):
+            await db.execute("UPDATE users SET username = ? WHERE user_id = ?", (clean_uname, user_id))
+            await db.commit()
+
+        try:
+            inv = json.loads(row[1]) if row[1] else []
+        except Exception:
+            inv = []
+        now = int(time.time())
+        daily_cd = max(0, 86400 - (now - int(row[3] or 0)))
+        has_referrer = row[7] is not None
+        ref_counted = int(row[8] or 0) == 1
         return {
-            "is_new": True,
-            "stars": 0.0,
-            "deposited_stars": 0.0,
-            "inventory": [],
-            "referrals": 0,
-            "ref_pending_spin": bool(valid_ref),
-            "daily_cd": 0,
-            "last_daily_spin": 0,
-            "rig_mode": "normal",
+            "is_new": False,
+            "stars": round(float(row[0]), 2),
+            "inventory": inv,
+            "referrals": int(row[2] or 0),
+            "daily_cd": daily_cd,
+            "rig_mode": row[4] or "normal",
+            "deposited_stars": round(float(row[6] or 0), 2),
+            "ref_pending_spin": bool(has_referrer and not ref_counted),
         }
-
-    row = rows[0]
-    patch_vals: dict = {}
-    if clean_uname and clean_uname != (row.get("username") or ""):
-        patch_vals["username"] = clean_uname
-
-    actual_refs = await sync_referrals_count(uid)
-    if actual_refs != int(row.get("referrals_count") or 0):
-        patch_vals["referrals_count"] = actual_refs
-
-    if patch_vals:
-        await sb.patch("users", {"user_id": f"eq.{uid}"}, patch_vals)
-
-    inv = _parse_inventory(row.get("inventory"))
-    last_spin = int(row.get("last_daily_spin") or 0)
-    now = int(time.time())
-    daily_cd = max(0, 86400 - (now - last_spin)) if last_spin > 0 else 0
-    has_referrer = row.get("referrer_id") is not None
-    ref_counted = int(row.get("ref_counted") or 0) == 1
-
-    return {
-        "is_new": False,
-        "stars": round(float(row.get("stars") or 0), 2),
-        "inventory": inv,
-        "referrals": actual_refs,
-        "daily_cd": daily_cd,
-        "last_daily_spin": last_spin,
-        "rig_mode": row.get("rig_mode") or "normal",
-        "deposited_stars": round(float(row.get("deposited_stars") or 0), 2),
-        "ref_pending_spin": bool(has_referrer and not ref_counted),
-    }
 
 
 def admin_main_kb():
@@ -421,12 +340,14 @@ async def step_bal_username(message: Message, state: FSMContext):
         await message.answer("Напиши @username или ID игрока:")
         return
 
-    if raw.isdigit():
-        rows = await sb.select("users", {"select": "user_id,username,stars", "user_id": f"eq.{int(raw)}"})
-    else:
-        rows = await sb.select("users", {"select": "user_id,username,stars", "username": f"eq.{raw.lower()}"})
+    async with aiosqlite.connect(DB_PATH) as db:
+        if raw.isdigit():
+            cur = await db.execute("SELECT user_id, username, stars FROM users WHERE user_id = ?", (int(raw),))
+        else:
+            cur = await db.execute("SELECT user_id, username, stars FROM users WHERE LOWER(username) = ?", (raw.lower(),))
+        row = await cur.fetchone()
 
-    if not rows:
+    if not row:
         await message.answer(
             f"❌ Игрок <code>@{raw}</code> не найден в базе бота.\n"
             "Пусть он сначала зайдёт в бота, и попробуй снова:",
@@ -434,8 +355,7 @@ async def step_bal_username(message: Message, state: FSMContext):
         )
         return
 
-    row = rows[0]
-    target_uid, target_uname, cur_stars = int(row["user_id"]), row.get("username") or str(row["user_id"]), round(float(row.get("stars") or 0), 2)
+    target_uid, target_uname, cur_stars = int(row[0]), row[1] or str(row[0]), round(float(row[2] or 0), 2)
     await state.clear()
 
     await message.answer(
@@ -450,17 +370,19 @@ async def step_bal_username(message: Message, state: FSMContext):
 async def apply_balance_delta(target_uid: int, op: str, amount: float) -> tuple[bool, str, float]:
     if amount <= 0:
         return False, "Сумма должна быть больше нуля", 0.0
-    rows = await sb.select("users", {"select": "stars,username", "user_id": f"eq.{int(target_uid)}"})
-    if not rows:
-        return False, "Игрок не найден", 0.0
-    row = rows[0]
-    old_stars = float(row.get("stars") or 0)
-    uname = row.get("username") or str(target_uid)
-    if op == "add":
-        new_stars = round(old_stars + amount, 2)
-    else:
-        new_stars = round(max(0.0, old_stars - amount), 2)
-    await sb.patch("users", {"user_id": f"eq.{int(target_uid)}"}, {"stars": new_stars})
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT stars, username FROM users WHERE user_id = ?", (target_uid,))
+        row = await cur.fetchone()
+        if not row:
+            return False, "Игрок не найден", 0.0
+        old_stars = float(row[0] or 0)
+        uname = row[1] or str(target_uid)
+        if op == "add":
+            new_stars = round(old_stars + amount, 2)
+        else:
+            new_stars = round(max(0.0, old_stars - amount), 2)
+        await db.execute("UPDATE users SET stars = ? WHERE user_id = ?", (new_stars, target_uid))
+        await db.commit()
     return True, uname, new_stars
 
 
@@ -636,12 +558,12 @@ async def msg_promo_reward(message: Message, state: FSMContext):
 
 
 async def save_new_promo(code: str, reward: float, max_uses: int):
-    await sb.insert(
-        "promocodes",
-        {"code": code.upper(), "reward": reward, "max_uses": max_uses, "used_count": 0},
-        upsert=True,
-        on_conflict="code",
-    )
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT OR REPLACE INTO promocodes (code, reward, max_uses, used_count) VALUES (?, ?, ?, 0)",
+            (code, reward, max_uses),
+        )
+        await db.commit()
 
 
 @dp.callback_query(AdminStates.waiting_promo_uses, F.data.startswith("adm:puses:"))
@@ -695,14 +617,12 @@ async def msg_promo_uses(message: Message, state: FSMContext):
 async def cb_list_promos(call: CallbackQuery):
     if not is_admin_check(call.from_user.id, call.from_user.username or ""):
         return
-    rows = await sb.select("promocodes", {"select": "code,reward,max_uses,used_count", "limit": "25"})
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT code, reward, max_uses, used_count FROM promocodes ORDER BY rowid DESC LIMIT 25")
+        rows = await cur.fetchall()
 
     lines = ["📋 <b>Последние промокоды:</b>\n"]
-    for r in rows:
-        code = r.get("code", "")
-        reward = float(r.get("reward") or 0)
-        max_uses = int(r.get("max_uses") or 0)
-        used = int(r.get("used_count") or 0)
+    for code, reward, max_uses, used in rows:
         lim = "♾" if max_uses == -1 else str(max_uses)
         lines.append(f"• <code>{code}</code> — <b>{fmt_num(reward)} ⭐️</b> ({used}/{lim})")
 
@@ -738,12 +658,14 @@ async def step_rig_username(message: Message, state: FSMContext):
         await message.answer("Напиши @username или ID игрока:")
         return
 
-    if raw.isdigit():
-        rows = await sb.select("users", {"select": "user_id,username,rig_mode", "user_id": f"eq.{int(raw)}"})
-    else:
-        rows = await sb.select("users", {"select": "user_id,username,rig_mode", "username": f"eq.{raw.lower()}"})
+    async with aiosqlite.connect(DB_PATH) as db:
+        if raw.isdigit():
+            cur = await db.execute("SELECT user_id, username, rig_mode FROM users WHERE user_id = ?", (int(raw),))
+        else:
+            cur = await db.execute("SELECT user_id, username, rig_mode FROM users WHERE LOWER(username) = ?", (raw.lower(),))
+        row = await cur.fetchone()
 
-    if not rows:
+    if not row:
         await message.answer(
             f"❌ Игрок <code>@{raw}</code> не найден в базе бота.\n"
             "Пусть он сначала зайдёт в бота, и попробуй снова:",
@@ -751,8 +673,7 @@ async def step_rig_username(message: Message, state: FSMContext):
         )
         return
 
-    row = rows[0]
-    target_uid, target_uname, cur_mode = int(row["user_id"]), row.get("username") or str(row["user_id"]), row.get("rig_mode") or "normal"
+    target_uid, target_uname, cur_mode = row[0], row[1] or str(row[0]), row[2] or "normal"
     await state.clear()
 
     kb = InlineKeyboardBuilder()
@@ -789,7 +710,9 @@ async def cb_set_rig(call: CallbackQuery):
         "lose0": "💀 0% — Ничего не залетает",
     }
 
-    await sb.patch("users", {"user_id": f"eq.{target_uid}"}, {"rig_mode": mode})
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET rig_mode = ? WHERE user_id = ?", (mode, target_uid))
+        await db.commit()
 
     await call.message.edit_text(
         f"✅ <b>Подкрут применён!</b>\n\n"
@@ -809,17 +732,26 @@ async def pre_checkout(query: PreCheckoutQuery):
 @dp.message(F.successful_payment)
 async def success_pay(message: Message):
     payload = message.successful_payment.invoice_payload
-    user_id = int(message.from_user.id)
-    cur_data = await get_user_data(user_id, username=message.from_user.username or "")
+    user_id = message.from_user.id
+    await get_user_data(user_id, username=message.from_user.username or "")
     if payload.startswith("upg_topup_"):
         amount = int(payload.split("_")[-1])
-        new_stars = round(float(cur_data["stars"]) + amount, 2)
-        new_dep = round(float(cur_data["deposited_stars"]) + amount, 2)
-        await sb.patch("users", {"user_id": f"eq.{user_id}"}, {"stars": new_stars, "deposited_stars": new_dep})
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                """
+                UPDATE users
+                SET stars = ROUND(stars + ?, 2),
+                    deposited_stars = ROUND(deposited_stars + ?, 2)
+                WHERE user_id = ?
+                """,
+                (amount, amount, user_id),
+            )
+            await db.commit()
+        data = await get_user_data(user_id)
         await message.answer(
             f"✅ Баланс пополнен на <b>+{amount} ⭐️</b>!\n"
-            f"Текущий баланс: <b>{new_stars} ⭐️</b>\n"
-            f"Всего пополнено: <b>{new_dep} ⭐️</b>",
+            f"Текущий баланс: <b>{data['stars']} ⭐️</b>\n"
+            f"Всего пополнено: <b>{data['deposited_stars']} ⭐️</b>",
             parse_mode="HTML",
         )
 
@@ -843,8 +775,8 @@ APP_HTML = """<!DOCTYPE html>
   body {
     min-height: 100vh;
     background:
-      radial-gradient(circle at 50% 65%, rgba(132, 204, 22, 0.08) 0%, transparent 45%),
-      radial-gradient(circle at 50% 0%, rgba(56, 189, 248, 0.08) 0%, transparent 50%),
+      radial-gradient(circle at 50% 18%, rgba(132, 204, 22, 0.08) 0%, transparent 45%),
+      radial-gradient(circle at 50% 0%, rgba(56, 189, 248, 0.09) 0%, transparent 50%),
       linear-gradient(180deg, #0b0e14 0%, #101520 55%, #090c12 100%);
     background-attachment: fixed;
     color: #f1f5f9;
@@ -994,7 +926,6 @@ APP_HTML = """<!DOCTYPE html>
   .scale-left { left: 9px; top: 50%; transform: translateY(-50%); }
   .scale-right { right: 9px; top: 50%; transform: translateY(-50%); }
 
-  /* Зелёная зона шанса всегда снизу (центр на 180 град от верха) */
   .wheel-ring {
     position: absolute;
     inset: 16px;
@@ -1002,7 +933,7 @@ APP_HTML = """<!DOCTYPE html>
     background: #1c2029;
     -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 20px), #000 calc(100% - 19px));
     mask: radial-gradient(farthest-side, transparent calc(100% - 20px), #000 calc(100% - 19px));
-    transition: background 0.25s ease;
+    transition: background 0.25s ease, box-shadow 0.25s ease;
   }
   .wheel-backdrop-disc {
     position: absolute;
@@ -1034,7 +965,6 @@ APP_HTML = """<!DOCTYPE html>
     transform: rotate(0deg);
     pointer-events: none;
   }
-  /* Стрелка внизу: при 0 deg указывает ровно вниз/в зелёную зону снизу */
   .bottom-pointer {
     position: absolute;
     bottom: -3px;
@@ -1725,7 +1655,7 @@ tg.expand();
 
 const tgUser = tg.initDataUnsafe?.user || { id: 999999, first_name: "Игрок", username: "" };
 const refUrl = `https://t.me/UpgraderGiftGame_bot?start=ref_${tgUser.id}`;
-const STORAGE_KEY = `upg_v3_${tgUser.id}`;
+const STORAGE_KEY = `upg_backup_${tgUser.id}`;
 
 document.getElementById("profFullName").innerText = [tgUser.first_name, tgUser.last_name].filter(Boolean).join(" ") || "Игрок";
 document.getElementById("profUsername").innerText = tgUser.username ? `@${tgUser.username}` : "Без юзернейма";
@@ -1796,7 +1726,6 @@ let state = {
   inventory: [],
   referrals: 0,
   dailyCd: 0,
-  lastDailySpin: 0,
   selectedInvIdx: 0,
   selectedTargetId: "cake_50",
   activePresetKey: null,
@@ -1857,21 +1786,17 @@ function buyCustomStars() {
 
 function saveLocalBackup() {
   try {
-    const payload = {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({
       stars: state.stars,
       depositedStars: state.depositedStars,
-      inventory: state.inventory,
-      referrals: state.referrals,
-      lastDailySpin: state.lastDailySpin
-    };
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
-    localStorage.setItem("upg_v2_" + tgUser.id, JSON.stringify(payload));
+      inventory: state.inventory
+    }));
   } catch (e) {}
 }
 
 function loadLocalBackup() {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem("upg_v2_" + tgUser.id);
+    const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return null;
     return JSON.parse(raw);
   } catch (e) {
@@ -1886,42 +1811,29 @@ async function loadState() {
     const d = await r.json();
 
     const backup = loadLocalBackup();
-    const nowSec = Math.floor(Date.now() / 1000);
-
-    if (d.is_new && backup) {
+    if (d.is_new && backup && (backup.stars > 0 || (backup.inventory && backup.inventory.length > 0))) {
       state.stars = backup.stars || 0;
       state.depositedStars = backup.depositedStars || 0;
-      state.inventory = Array.isArray(backup.inventory) ? backup.inventory : [];
-      state.lastDailySpin = backup.lastDailySpin || 0;
-      state.dailyCd = state.lastDailySpin > 0 ? Math.max(0, 86400 - (nowSec - state.lastDailySpin)) : 0;
-      if (state.stars > 0 || state.depositedStars > 0 || state.inventory.length > 0 || state.lastDailySpin > 0) {
-        await saveState(false, state.depositedStars);
-      }
+      state.inventory = backup.inventory || [];
+      await saveState();
     } else {
-      state.stars = Math.max(Number(d.stars || 0), Number(backup?.stars || 0));
-      state.depositedStars = Math.max(Number(d.deposited_stars || 0), Number(backup?.depositedStars || 0));
-      const srvInv = Array.isArray(d.inventory) ? d.inventory : [];
-      const bkpInv = Array.isArray(backup?.inventory) ? backup.inventory : [];
-      state.inventory = srvInv.length >= bkpInv.length ? srvInv : bkpInv;
-      state.lastDailySpin = Math.max(Number(d.last_daily_spin || 0), Number(backup?.lastDailySpin || 0));
-      state.dailyCd = state.lastDailySpin > 0 ? Math.max(0, 86400 - (nowSec - state.lastDailySpin)) : 0;
+      state.stars = d.stars || 0;
+      state.depositedStars = d.deposited_stars || 0;
+      state.inventory = d.inventory || [];
       saveLocalBackup();
     }
 
-    state.referrals = Math.max(Number(d.referrals || 0), Number(backup?.referrals || 0));
+    state.referrals = d.referrals || 0;
+    state.dailyCd = d.daily_cd || 0;
     if (state.selectedInvIdx >= state.inventory.length) state.selectedInvIdx = 0;
     autoFixTargetIfNeeded();
     refreshAll();
   } catch (e) {
     const backup = loadLocalBackup();
-    const nowSec = Math.floor(Date.now() / 1000);
     if (backup) {
       state.stars = backup.stars || 0;
       state.depositedStars = backup.depositedStars || 0;
-      state.inventory = Array.isArray(backup.inventory) ? backup.inventory : [];
-      state.referrals = backup.referrals || 0;
-      state.lastDailySpin = backup.lastDailySpin || 0;
-      state.dailyCd = state.lastDailySpin > 0 ? Math.max(0, 86400 - (nowSec - state.lastDailySpin)) : 0;
+      state.inventory = backup.inventory || [];
     }
     refreshAll();
   }
@@ -1938,19 +1850,13 @@ async function saveState(dailyUsed = false, addedDeposit = 0) {
         stars: state.stars,
         inventory: state.inventory,
         daily_used: dailyUsed,
-        last_daily_spin: state.lastDailySpin,
         added_deposit: addedDeposit
       })
     });
     const d = await res.json();
-    if (typeof d.referrals === "number") state.referrals = Math.max(state.referrals, d.referrals);
-    if (typeof d.deposited_stars === "number") state.depositedStars = Math.max(state.depositedStars, d.deposited_stars);
+    if (typeof d.referrals === "number") state.referrals = d.referrals;
+    if (typeof d.deposited_stars === "number") state.depositedStars = d.deposited_stars;
     if (typeof d.stars === "number") state.stars = d.stars;
-    if (typeof d.last_daily_spin === "number" && d.last_daily_spin > 0) {
-      state.lastDailySpin = Math.max(state.lastDailySpin, d.last_daily_spin);
-      const nowSec = Math.floor(Date.now() / 1000);
-      state.dailyCd = Math.max(0, 86400 - (nowSec - state.lastDailySpin));
-    }
     saveLocalBackup();
     updateSlotsAndWheel();
   } catch (e) {}
@@ -2191,26 +2097,21 @@ function updateWithdrawBanner() {
   }
 }
 
-// Зелёная дуга центрирована внизу (180 deg от верха).
 function renderBottomArc(chancePct) {
   const ring = document.getElementById("wheelRing");
   if (!ring || chancePct <= 0) {
     if (ring) ring.style.background = "#1c2029";
     return;
   }
-  const arcDeg = Math.min(360, Math.max(8, (chancePct / 100) * 360));
-  if (arcDeg >= 359.5) {
-    ring.style.background = "#84cc16";
-    return;
-  }
-  const centerBottom = 180;
-  const startDeg = (centerBottom - arcDeg / 2 + 360) % 360;
-  const endDeg = (centerBottom + arcDeg / 2) % 360;
+  const arcDeg = Math.min(356, Math.max(8, (chancePct / 100) * 360));
+  const half = arcDeg / 2;
+  const startA = (360 - half) % 360;
+  const endA = half;
 
-  if (startDeg < endDeg) {
-    ring.style.background = `conic-gradient(from 0deg, #1c2029 0deg ${startDeg}deg, #84cc16 ${startDeg}deg ${endDeg}deg, #1c2029 ${endDeg}deg 360deg)`;
+  if (startA > endA) {
+    ring.style.background = `conic-gradient(from 0deg, #a3e635 0deg ${endA}deg, #1c2029 ${endA}deg ${startA}deg, #a3e635 ${startA}deg 360deg)`;
   } else {
-    ring.style.background = `conic-gradient(from 0deg, #84cc16 0deg ${endDeg}deg, #1c2029 ${endDeg}deg ${startDeg}deg, #84cc16 ${startDeg}deg 360deg)`;
+    ring.style.background = `conic-gradient(from ${startA}deg, #a3e635 0deg ${arcDeg}deg, #1c2029 ${arcDeg}deg 360deg)`;
   }
 }
 
@@ -2316,7 +2217,7 @@ function renderGrid() {
     if (!state.inventory.length) {
       grid.innerHTML = `
         <div style="grid-column:span 3;text-align:center;padding:18px 8px;">
-          <div style="font-size:12px;color:#94a3b8;margin-bottom:10px;">Инвентарь пуст</div>
+          <div style="font-size:12px;color:#94a3b8;margin-bottom:10px;">У тебя пока нет подарков в инвентаре</div>
           <button class="buy-mini-btn" style="padding:10px;font-size:11px;" onclick="switchTab('shop')">ПЕРЕЙТИ В МАГАЗИН 🛒</button>
         </div>
       `;
@@ -2549,20 +2450,10 @@ async function runUpgrade() {
     isWin = false;
   }
 
-  const arcDeg = Math.min(356, Math.max(8, (displayChance / 100) * 360));
-  const halfArc = arcDeg / 2;
-
-  let stopAngle;
-  if (isWin) {
-    const safeHalf = Math.max(3, halfArc * 0.75);
-    const offsetFromBottom = (Math.random() * 2 - 1) * safeHalf;
-    stopAngle = (offsetFromBottom + 360) % 360;
-  } else {
-    const outsideSpan = Math.max(12, 360 - arcDeg);
-    const safeSpan = Math.max(6, outsideSpan - 12);
-    const fromBottomCounterClock = halfArc + 6 + Math.random() * safeSpan;
-    stopAngle = fromBottomCounterClock % 360;
-  }
+  const winHalfDeg = Math.min(175, Math.max(6, ((displayChance / 100) * 360) / 2));
+  const stopAngle = isWin
+    ? ((360 - winHalfDeg * 0.75 + Math.random() * (winHalfDeg * 1.5)) % 360)
+    : (winHalfDeg + 14 + Math.random() * Math.max(10, 360 - winHalfDeg * 2 - 28));
 
   const rotor = document.getElementById("arrowRotor");
   const startDeg = state.currentRotorDeg % 360;
@@ -2577,28 +2468,38 @@ async function runUpgrade() {
   rotor.style.transform = `rotate(${targetDeg}deg)`;
 
   setTimeout(() => {
-    state.spinning = false;
-    state.upgradingLock = false;
-    state._lockedChance = 0;
-    state.currentRotorDeg = stopAngle;
+    rotor.style.transition = "transform 0.55s cubic-bezier(0.22, 1, 0.36, 1)";
+    rotor.style.transform = `rotate(${targetDeg + (isWin ? 4 : -4)}deg)`;
 
-    if (serverInv) {
-      state.inventory = serverInv;
-    } else {
-      state.inventory.splice(state.selectedInvIdx, 1);
-      if (isWin) state.inventory.unshift({ ...targetItem });
-    }
-    state.selectedInvIdx = 0;
-    autoFixTargetIfNeeded();
-    saveLocalBackup();
+    setTimeout(() => {
+      rotor.style.transition = "transform 0.35s ease-out";
+      rotor.style.transform = "rotate(0deg)";
+      state.currentRotorDeg = 0;
 
-    if (isWin) {
-      notify(`🎉 ЗАЛЕТЕЛО! Попали в зелёную зону, выигран ${targetItem.name} (${targetItem.price} ⭐️)!`);
-    } else {
-      notify("💥 Мимо зелёной зоны! Подарок сгорел");
-    }
-    refreshAll();
-  }, 5300);
+      setTimeout(() => {
+        state.spinning = false;
+        state.upgradingLock = false;
+        state._lockedChance = 0;
+
+        if (serverInv) {
+          state.inventory = serverInv;
+        } else {
+          state.inventory.splice(state.selectedInvIdx, 1);
+          if (isWin) state.inventory.unshift({ ...targetItem });
+        }
+        state.selectedInvIdx = 0;
+        autoFixTargetIfNeeded();
+        saveLocalBackup();
+
+        if (isWin) {
+          notify(`🎉 ЗАЛЕТЕЛО! Выигран ${targetItem.name} (${targetItem.price} ⭐️)!`);
+        } else {
+          notify("💥 Не повезло! Подарок сгорел");
+        }
+        refreshAll();
+      }, 360);
+    }, 560);
+  }, 5250);
 }
 
 const STAR_PRIZES = [1, 2, 4, 8];
@@ -2649,10 +2550,7 @@ function spinDailyBonus() {
   const wonStars = weightedPool[Math.floor(Math.random() * weightedPool.length)];
 
   state.dailySpinning = true;
-  state.lastDailySpin = Math.floor(Date.now() / 1000);
   state.dailyCd = 86400;
-  saveLocalBackup();
-
   const btn = document.getElementById("dailySpinBtn");
   btn.disabled = true;
   btn.innerText = "🎡 КРУТИМ...";
@@ -2723,41 +2621,44 @@ async def api_get_state(request):
 async def api_set_state(request):
     body = await request.json()
     uid = int(body.get("user_id", 0))
-    stars = round(float(body.get("stars", 0)), 2)
-    inv = body.get("inventory", [])
-    if not isinstance(inv, list):
-        inv = _parse_inventory(inv)
+    stars = float(body.get("stars", 0))
+    inv = json.dumps(body.get("inventory", []))
     daily_used = bool(body.get("daily_used", False))
     added_deposit = max(0.0, float(body.get("added_deposit", 0) or 0))
-    client_last_spin = int(body.get("last_daily_spin", 0) or 0)
 
-    cur_data = await get_user_data(uid)
-    new_dep = round(float(cur_data["deposited_stars"]) + added_deposit, 2)
-    patch_payload: dict = {
-        "stars": stars,
-        "inventory": inv,
-        "deposited_stars": new_dep,
-    }
-
-    if daily_used:
-        now_ts = client_last_spin if client_last_spin > 0 else int(time.time())
-        patch_payload["last_daily_spin"] = max(int(cur_data["last_daily_spin"] or 0), now_ts)
-
-    await sb.patch("users", {"user_id": f"eq.{uid}"}, patch_payload)
-
-    if daily_used:
-        u_rows = await sb.select("users", {"select": "referrer_id,ref_counted", "user_id": f"eq.{uid}"})
-        if u_rows:
-            ref_id = u_rows[0].get("referrer_id")
-            ref_counted = int(u_rows[0].get("ref_counted") or 0)
-            if ref_id is not None and ref_counted == 0:
-                ref_uid = int(ref_id)
-                await sb.patch("users", {"user_id": f"eq.{uid}"}, {"ref_counted": 1})
-                ref_rows = await sb.select("users", {"select": "stars", "user_id": f"eq.{ref_uid}"})
-                if ref_rows:
-                    ref_new_stars = round(float(ref_rows[0].get("stars") or 0) + REF_SPIN_BONUS_STARS, 2)
-                    await sb.patch("users", {"user_id": f"eq.{ref_uid}"}, {"stars": ref_new_stars})
-                await sync_referrals_count(ref_uid)
+    await get_user_data(uid)
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            UPDATE users
+            SET stars = ?,
+                inventory = ?,
+                deposited_stars = ROUND(deposited_stars + ?, 2)
+            WHERE user_id = ?
+            """,
+            (round(stars, 2), inv, round(added_deposit, 2), uid),
+        )
+        if daily_used:
+            now_ts = int(time.time())
+            await db.execute(
+                "UPDATE users SET last_daily_spin = ? WHERE user_id = ?",
+                (now_ts, uid),
+            )
+            cur = await db.execute("SELECT referrer_id, ref_counted FROM users WHERE user_id = ?", (uid,))
+            ref_row = await cur.fetchone()
+            if ref_row and ref_row[0] is not None and int(ref_row[1] or 0) == 0:
+                ref_uid = int(ref_row[0])
+                await db.execute("UPDATE users SET ref_counted = 1 WHERE user_id = ?", (uid,))
+                await db.execute(
+                    """
+                    UPDATE users
+                    SET referrals_count = referrals_count + 1,
+                        stars = ROUND(stars + ?, 2)
+                    WHERE user_id = ?
+                    """,
+                    (REF_SPIN_BONUS_STARS, ref_uid),
+                )
+        await db.commit()
 
     updated = await get_user_data(uid)
     return web.json_response({
@@ -2765,7 +2666,6 @@ async def api_set_state(request):
         "stars": updated["stars"],
         "deposited_stars": updated["deposited_stars"],
         "referrals": updated["referrals"],
-        "last_daily_spin": updated["last_daily_spin"],
     })
 
 
@@ -2814,7 +2714,10 @@ async def api_upgrade(request):
     if is_win:
         inv.insert(0, target_item)
 
-    await sb.patch("users", {"user_id": f"eq.{uid}"}, {"inventory": inv})
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET inventory = ? WHERE user_id = ?", (json.dumps(inv), uid))
+        await db.commit()
+
     return web.json_response({"ok": True, "win": is_win, "inventory": inv})
 
 
@@ -2825,26 +2728,28 @@ async def api_promo(request):
     if uid <= 0 or not code:
         return web.json_response({"ok": False, "error": "Некорректный промокод"})
 
-    user_data = await get_user_data(uid)
-    promo_rows = await sb.select("promocodes", {"select": "code,reward,max_uses,used_count", "code": f"eq.{code}"})
-    if not promo_rows:
-        return web.json_response({"ok": False, "error": "Такого промокода нет"})
+    await get_user_data(uid)
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT reward, max_uses, used_count FROM promocodes WHERE code = ?", (code,))
+        row = await cur.fetchone()
+        if not row:
+            return web.json_response({"ok": False, "error": "Такого промокода нет"})
 
-    prow = promo_rows[0]
-    reward = float(prow.get("reward") or 0)
-    max_uses = int(prow.get("max_uses") or 0)
-    used_count = int(prow.get("used_count") or 0)
-    if max_uses != -1 and used_count >= max_uses:
-        return web.json_response({"ok": False, "error": "Лимит активаций исчерпан"})
+        reward, max_uses, used_count = float(row[0]), int(row[1]), int(row[2])
+        if max_uses != -1 and used_count >= max_uses:
+            return web.json_response({"ok": False, "error": "Лимит активаций исчерпан"})
 
-    act_rows = await sb.select("promo_activations", {"select": "user_id", "user_id": f"eq.{uid}", "code": f"eq.{code}"})
-    if act_rows:
-        return web.json_response({"ok": False, "error": "Ты уже активировал этот код"})
+        cur2 = await db.execute("SELECT 1 FROM promo_activations WHERE user_id = ? AND code = ?", (uid, code))
+        if await cur2.fetchone():
+            return web.json_response({"ok": False, "error": "Ты уже активировал этот код"})
 
-    await sb.insert("promo_activations", {"user_id": uid, "code": code}, upsert=False)
-    await sb.patch("promocodes", {"code": f"eq.{code}"}, {"used_count": used_count + 1})
-    new_stars = round(float(user_data["stars"]) + reward, 2)
-    await sb.patch("users", {"user_id": f"eq.{uid}"}, {"stars": new_stars})
+        await db.execute("INSERT INTO promo_activations (user_id, code) VALUES (?, ?)", (uid, code))
+        await db.execute("UPDATE promocodes SET used_count = used_count + 1 WHERE code = ?", (code,))
+        await db.execute("UPDATE users SET stars = ROUND(stars + ?, 2) WHERE user_id = ?", (reward, uid))
+        await db.commit()
+
+        cur3 = await db.execute("SELECT stars FROM users WHERE user_id = ?", (uid,))
+        new_stars = round(float((await cur3.fetchone())[0]), 2)
 
     return web.json_response({"ok": True, "reward": reward, "stars": new_stars})
 
@@ -2931,7 +2836,9 @@ async def api_withdraw(request):
         })
 
     inv.pop(inv_idx)
-    await sb.patch("users", {"user_id": f"eq.{uid}"}, {"inventory": inv})
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET inventory = ? WHERE user_id = ?", (json.dumps(inv), uid))
+        await db.commit()
 
     try:
         await bot.send_message(
@@ -2962,4 +2869,30 @@ async def api_invoice(request):
 
 async def start_web():
     app = web.Application()
-    a
+    app.router.add_get("/", handle_index)
+    app.router.add_get("/api/state", api_get_state)
+    app.router.add_post("/api/state", api_set_state)
+    app.router.add_post("/api/upgrade", api_upgrade)
+    app.router.add_post("/api/promo", api_promo)
+    app.router.add_post("/api/withdraw", api_withdraw)
+    app.router.add_get("/api/invoice", api_invoice)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.environ.get("PORT", 10000))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+
+
+async def main():
+    await init_db()
+    await refresh_telegram_gifts()
+    await start_web()
+    await bot.set_chat_menu_button(
+        menu_button=MenuButtonWebApp(text="⚡ Upgrader", web_app=WebAppInfo(url=WEBAPP_URL))
+    )
+    await bot.delete_webhook(drop_pending_updates=True)
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
