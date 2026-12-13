@@ -27,6 +27,11 @@ WEBAPP_URL = "https://upgrader-gift-game.onrender.com"
 ADMIN_USERNAME = "huylop"
 DB_PATH = "upgrader.db"
 
+WITHDRAW_MIN_REFERRALS = 4
+WITHDRAW_MIN_DEPOSIT = 25.0
+REF_SPIN_BONUS_STARS = 15.0
+MAX_NORMAL_WIN_PRICE = 50.0  # Тортик и подарки до 50 ⭐️ включительно; дороже 50 ⭐️ без win100 не падают
+
 logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
@@ -93,9 +98,11 @@ async def init_db():
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
                 username TEXT NOT NULL DEFAULT '',
-                stars REAL NOT NULL DEFAULT 50,
+                stars REAL NOT NULL DEFAULT 0,
+                deposited_stars REAL NOT NULL DEFAULT 0,
                 inventory TEXT NOT NULL DEFAULT '[]',
                 referrer_id INTEGER DEFAULT NULL,
+                ref_counted INTEGER NOT NULL DEFAULT 0,
                 referrals_count INTEGER NOT NULL DEFAULT 0,
                 last_daily_spin INTEGER NOT NULL DEFAULT 0,
                 rig_mode TEXT NOT NULL DEFAULT 'normal'
@@ -123,8 +130,10 @@ async def init_db():
         )
         for col_sql in [
             "ALTER TABLE users ADD COLUMN username TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE users ADD COLUMN deposited_stars REAL NOT NULL DEFAULT 0",
             "ALTER TABLE users ADD COLUMN inventory TEXT NOT NULL DEFAULT '[]'",
             "ALTER TABLE users ADD COLUMN referrer_id INTEGER DEFAULT NULL",
+            "ALTER TABLE users ADD COLUMN ref_counted INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE users ADD COLUMN referrals_count INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE users ADD COLUMN last_daily_spin INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE users ADD COLUMN rig_mode TEXT NOT NULL DEFAULT 'normal'",
@@ -146,44 +155,38 @@ async def get_user_data(user_id: int, username: str = "", ref_id: int | None = N
     clean_uname = username.lstrip("@").lower() if username else ""
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute(
-            "SELECT stars, inventory, referrals_count, last_daily_spin, rig_mode, username FROM users WHERE user_id = ?",
+            """
+            SELECT stars, inventory, referrals_count, last_daily_spin, rig_mode,
+                   username, deposited_stars, referrer_id, ref_counted
+            FROM users WHERE user_id = ?
+            """,
             (user_id,),
         )
         row = await cur.fetchone()
         if not row:
-            default_inv = json.dumps([
-                {
-                    "id": "heart_15",
-                    "name": "СЕРДЕЧКО",
-                    "price": 15,
-                    "isNft": False,
-                    "emoji": "❤️",
-                    "img": "",
-                }
-            ])
             valid_ref = ref_id if (ref_id and ref_id != user_id) else None
+            if valid_ref:
+                ref_cur = await db.execute("SELECT 1 FROM users WHERE user_id = ?", (valid_ref,))
+                if not await ref_cur.fetchone():
+                    valid_ref = None
             await db.execute(
                 """
-                INSERT INTO users (user_id, username, stars, inventory, referrer_id, referrals_count, last_daily_spin, rig_mode)
-                VALUES (?, ?, 50, ?, ?, 0, 0, 'normal')
-                """,
-                (user_id, clean_uname, default_inv, valid_ref),
-            )
-            if valid_ref:
-                await db.execute(
-                    """
-                    UPDATE users
-                    SET referrals_count = referrals_count + 1,
-                        stars = ROUND(stars + 15, 2)
-                    WHERE user_id = ?
-                    """,
-                    (valid_ref,),
+                INSERT INTO users (
+                    user_id, username, stars, deposited_stars, inventory,
+                    referrer_id, ref_counted, referrals_count, last_daily_spin, rig_mode
                 )
+                VALUES (?, ?, 0, 0, '[]', ?, 0, 0, 0, 'normal')
+                """,
+                (user_id, clean_uname, valid_ref),
+            )
             await db.commit()
             return {
-                "stars": 50.0,
-                "inventory": json.loads(default_inv),
+                "is_new": True,
+                "stars": 0.0,
+                "deposited_stars": 0.0,
+                "inventory": [],
                 "referrals": 0,
+                "ref_pending_spin": bool(valid_ref),
                 "daily_cd": 0,
                 "rig_mode": "normal",
             }
@@ -198,12 +201,17 @@ async def get_user_data(user_id: int, username: str = "", ref_id: int | None = N
             inv = []
         now = int(time.time())
         daily_cd = max(0, 86400 - (now - int(row[3] or 0)))
+        has_referrer = row[7] is not None
+        ref_counted = int(row[8] or 0) == 1
         return {
+            "is_new": False,
             "stars": round(float(row[0]), 2),
             "inventory": inv,
             "referrals": int(row[2] or 0),
             "daily_cd": daily_cd,
             "rig_mode": row[4] or "normal",
+            "deposited_stars": round(float(row[6] or 0), 2),
+            "ref_pending_spin": bool(has_referrer and not ref_counted),
         }
 
 
@@ -236,15 +244,13 @@ async def cmd_start(message: Message, command: CommandObject):
     kb.button(text="🎄 Открыть UpgraderGift App", web_app=WebAppInfo(url=WEBAPP_URL))
     await message.answer(
         "🎄 <b>UpgraderGift — Новогодний Апгрейдер Подарков!</b>\n\n"
-        "• Покупай обычные подарки Telegram (от ❤️ за 15 ⭐️ до 💍 Кольца за 100 ⭐️) и улучшай их!\n"
-        "• Активируй промокоды в Профиле и забирай бонусные звёзды\n"
-        "• Выводи выигранные подарки прямо в Telegram!",
+        "• Покупай подарки в магазине и улучшай их\n"
+        "• Активируй промокоды и крути ежедневный барабан в Профиле\n"
+        "• Приглашай друзей по рефералке — реферал засчитывается после его фри-спина!",
         parse_mode="HTML",
         reply_markup=kb.as_markup(),
     )
 
-
-# ================= АДМИН-ПАНЕЛЬ В БОТЕ (/admin) =================
 
 @dp.message(Command("admin"))
 async def cmd_admin(message: Message, state: FSMContext):
@@ -273,8 +279,6 @@ async def cb_admin_menu(call: CallbackQuery, state: FSMContext):
     )
     await call.answer()
 
-
-# --- СОЗДАНИЕ ПРОМОКОДА ---
 
 @dp.callback_query(F.data == "adm:new_promo")
 async def cb_new_promo(call: CallbackQuery, state: FSMContext):
@@ -441,8 +445,6 @@ async def cb_list_promos(call: CallbackQuery):
     await call.answer()
 
 
-# --- ПОДКРУТ ШАНСОВ ИГРОКУ ---
-
 @dp.callback_query(F.data == "adm:new_rig")
 async def cb_new_rig(call: CallbackQuery, state: FSMContext):
     if not is_admin_check(call.from_user.id, call.from_user.username or ""):
@@ -489,8 +491,8 @@ async def step_rig_username(message: Message, state: FSMContext):
 
     kb = InlineKeyboardBuilder()
     kb.button(text="🔥 100% — Всё залетает", callback_data=f"adm:setrig:{target_uid}:win100")
-    kb.button(text="📈 +35% к шансу (сильный)", callback_data=f"adm:setrig:{target_uid}:boost35")
-    kb.button(text="📈 +15% к шансу (средний)", callback_data=f"adm:setrig:{target_uid}:boost15")
+    kb.button(text="📈 +35% к шансу (до 50 ⭐️)", callback_data=f"adm:setrig:{target_uid}:boost35")
+    kb.button(text="📈 +15% к шансу (до 50 ⭐️)", callback_data=f"adm:setrig:{target_uid}:boost15")
     kb.button(text="⚖️ Обычный шанс (сброс)", callback_data=f"adm:setrig:{target_uid}:normal")
     kb.button(text="💀 0% — Ничего не залетает", callback_data=f"adm:setrig:{target_uid}:lose0")
     kb.button(text="⬅️ Назад в админку", callback_data="adm:menu")
@@ -515,9 +517,9 @@ async def cb_set_rig(call: CallbackQuery):
 
     mode_names = {
         "win100": "🔥 100% — Всё залетает",
-        "boost35": "📈 +35% к шансу",
-        "boost15": "📈 +15% к шансу",
-        "normal": "⚖️ Обычный шанс (без подкрута)",
+        "boost35": "📈 +35% к шансу (до 50 ⭐️)",
+        "boost15": "📈 +15% к шансу (до 50 ⭐️)",
+        "normal": "⚖️ Обычный шанс (до 50 ⭐️)",
         "lose0": "💀 0% — Ничего не залетает",
     }
 
@@ -548,11 +550,21 @@ async def success_pay(message: Message):
     if payload.startswith("upg_topup_"):
         amount = int(payload.split("_")[-1])
         async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute("UPDATE users SET stars = ROUND(stars + ?, 2) WHERE user_id = ?", (amount, user_id))
+            await db.execute(
+                """
+                UPDATE users
+                SET stars = ROUND(stars + ?, 2),
+                    deposited_stars = ROUND(deposited_stars + ?, 2)
+                WHERE user_id = ?
+                """,
+                (amount, amount, user_id),
+            )
             await db.commit()
         data = await get_user_data(user_id)
         await message.answer(
-            f"✅ Баланс пополнен на <b>+{amount} ⭐️</b>!\nТекущий баланс: <b>{data['stars']} ⭐️</b>",
+            f"✅ Баланс пополнен на <b>+{amount} ⭐️</b>!\n"
+            f"Текущий баланс: <b>{data['stars']} ⭐️</b>\n"
+            f"Всего пополнено: <b>{data['deposited_stars']} ⭐️</b>",
             parse_mode="HTML",
         )
 
@@ -757,7 +769,7 @@ APP_HTML = """<!DOCTYPE html>
     position: absolute;
     inset: 0;
     border-radius: 50%;
-    background: conic-gradient(#22c55e 0deg 144deg, #16223b 144deg 360deg);
+    background: #16223b;
     border: 3px solid rgba(255, 255, 255, 0.14);
   }
   .wheel-inner {
@@ -772,6 +784,8 @@ APP_HTML = """<!DOCTYPE html>
     justify-content: center;
     border: 2px solid rgba(148, 197, 255, 0.18);
     z-index: 2;
+    text-align: center;
+    padding: 0 8px;
   }
   .arrow-rotor {
     position: absolute;
@@ -816,8 +830,14 @@ APP_HTML = """<!DOCTYPE html>
     letter-spacing: 0.5px;
     box-shadow: 0 5px 18px rgba(34, 197, 94, 0.38);
     margin-bottom: 12px;
+    transition: 0.15s;
   }
-  .btn-upgrade:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-upgrade:disabled {
+    background: #1e293b;
+    color: #64748b;
+    box-shadow: none;
+    cursor: not-allowed;
+  }
 
   .tabs-bar {
     display: grid;
@@ -906,6 +926,9 @@ APP_HTML = """<!DOCTYPE html>
   .gift-card.selected-target {
     border-color: #22c55e;
     background: rgba(34, 197, 94, 0.2);
+  }
+  .gift-card.invalid-target {
+    opacity: 0.45;
   }
   .nft-tag {
     position: absolute;
@@ -1003,7 +1026,7 @@ APP_HTML = """<!DOCTYPE html>
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: 8px;
-    margin-bottom: 12px;
+    margin-bottom: 10px;
   }
   .stat-tile {
     background: rgba(15, 25, 48, 0.9);
@@ -1015,6 +1038,18 @@ APP_HTML = """<!DOCTYPE html>
   .stat-tile .lbl { font-size: 10px; font-weight: 800; color: #94a3b8; text-transform: uppercase; }
   .stat-tile .val { font-size: 18px; font-weight: 900; color: #fbbf24; margin-top: 3px; }
   .stat-tile .val.cyan { color: #38bdf8; }
+
+  .req-banner {
+    background: rgba(15, 23, 42, 0.88);
+    border: 1px solid rgba(148, 197, 255, 0.22);
+    border-radius: 12px;
+    padding: 9px 11px;
+    font-size: 11px;
+    color: #cbd5e1;
+    margin-bottom: 10px;
+    line-height: 1.45;
+  }
+  .req-banner b { color: #fff; }
 
   .promo-row {
     display: flex;
@@ -1164,7 +1199,8 @@ APP_HTML = """<!DOCTYPE html>
     font-weight: 800;
     z-index: 200;
     display: none;
-    white-space: nowrap;
+    max-width: 92vw;
+    text-align: center;
   }
 </style>
 </head>
@@ -1191,7 +1227,7 @@ APP_HTML = """<!DOCTYPE html>
     <div class="top-right">
       <button class="profile-btn" id="topProfBtn" onclick="toggleProfileView()">👤 Профиль</button>
       <div class="bal-pill">
-        <span id="starsVal">50</span> ⭐️
+        <span id="starsVal">0</span> ⭐️
         <button class="plus-btn" onclick="openProfileView()">+</button>
       </div>
     </div>
@@ -1212,14 +1248,14 @@ APP_HTML = """<!DOCTYPE html>
       </div>
       <div class="wheel-inner">
         <div style="font-size:27px;font-weight:900;color:#22c55e;" id="chanceText">0.0%</div>
-        <div style="font-size:10px;color:#94a3b8;font-weight:900;letter-spacing:0.5px;" id="multText">КОЭФ. x0.00</div>
+        <div style="font-size:10px;color:#94a3b8;font-weight:900;letter-spacing:0.5px;" id="multText">ВЫБЕРИ ПРЕДМЕТ</div>
       </div>
     </div>
 
-    <button class="btn-upgrade" id="upgBtn" onclick="runUpgrade()">⚡ УЛУЧШИТЬ ПОДАРОК</button>
+    <button class="btn-upgrade" id="upgBtn" onclick="runUpgrade()" disabled>⚡ ВЫБЕРИ ПРЕДМЕТ И ЦЕЛЬ</button>
 
     <div class="tabs-bar">
-      <button class="tab-btn active" id="tab-inv" onclick="switchTab('inv')">🎒 Инвентарь (<span id="invBadge">1</span>)</button>
+      <button class="tab-btn active" id="tab-inv" onclick="switchTab('inv')">🎒 Инвентарь (<span id="invBadge">0</span>)</button>
       <button class="tab-btn" id="tab-target" onclick="switchTab('target')">🎯 Цель</button>
       <button class="tab-btn" id="tab-shop" onclick="switchTab('shop')">🛒 Магазин</button>
     </div>
@@ -1252,12 +1288,16 @@ APP_HTML = """<!DOCTYPE html>
       <div class="stats-two-col">
         <div class="stat-tile">
           <div class="lbl">Ваши звёзды</div>
-          <div class="val"><span id="profStarsBig">50</span> ⭐️</div>
+          <div class="val"><span id="profStarsBig">0</span> ⭐️</div>
         </div>
         <div class="stat-tile">
-          <div class="lbl">Ваши рефералы</div>
-          <div class="val cyan"><span id="profRefsBig">0</span> чел.</div>
+          <div class="lbl">Приглашено друзей</div>
+          <div class="val cyan"><span id="profRefsBig">0</span> / 4</div>
         </div>
+      </div>
+
+      <div class="req-banner" id="withdrawReqBanner">
+        📤 <b>Для вывода подарка нужно:</b> пригласить <b>4 друзей</b> (с прокрученным фри-спином) и пополнить баланс на <b>25 ⭐️</b>.
       </div>
 
       <div style="font-size:11px;font-weight:900;color:#cbd5e1;margin-top:4px;">🎟 ВВЕСТИ ПРОМОКОД НА ЗВЁЗДЫ:</div>
@@ -1266,13 +1306,13 @@ APP_HTML = """<!DOCTYPE html>
         <button class="promo-btn" onclick="activatePromo()">АКТИВИРОВАТЬ</button>
       </div>
 
-      <div style="font-size:11px;font-weight:900;color:#cbd5e1;margin-top:12px;">РЕФЕРАЛЬНАЯ ССЫЛКА (+15 ⭐️ ЗА ДРУГА):</div>
+      <div style="font-size:11px;font-weight:900;color:#cbd5e1;margin-top:12px;">РЕФЕРАЛЬНАЯ ССЫЛКА (ЗАСЧИТЫВАЕТСЯ ПОСЛЕ ФРИ-СПИНА):</div>
       <div class="ref-box">
         <div class="ref-link-text" id="refLinkText">https://t.me/UpgraderGiftGame_bot?start=ref_0</div>
         <button class="copy-btn" onclick="copyRefLink()">КОПИРОВАТЬ</button>
       </div>
 
-      <div style="font-size:11px;font-weight:900;color:#cbd5e1;margin-top:12px;">ПОПОЛНИТЬ БАЛАНС ЗВЁЗД:</div>
+      <div style="font-size:11px;font-weight:900;color:#cbd5e1;margin-top:12px;">ПОПОЛНИТЬ БАЛАНС ЗВЁЗД (ПОПОЛНЕНО: <span id="profDepBig">0</span> / 25 ⭐️):</div>
       <div class="topup-grid">
         <div class="topup-item" onclick="buyStars(50)">+50 ⭐️</div>
         <div class="topup-item" onclick="buyStars(150)">+150 ⭐️</div>
@@ -1283,11 +1323,11 @@ APP_HTML = """<!DOCTYPE html>
 
     <div class="panel">
       <div style="display:flex;justify-content:space-between;align-items:center;">
-        <span style="font-size:13px;font-weight:900;">🎡 ЕЖЕДНЕВНЫЙ БАРАБАН</span>
+        <span style="font-size:13px;font-weight:900;">🎡 ЕЖЕДНЕВНЫЙ БАРАБАН (ФРИ-СПИН)</span>
         <span style="font-size:10px;font-weight:900;color:#fbbf24;">РАЗ В 24 ЧАСА</span>
       </div>
       <div style="font-size:11px;color:#94a3b8;margin-top:3px;">
-        Крути барабан и забирай от <b>1 ⭐️</b> до <b>8 ⭐️</b> каждый день!
+        Крути фри-спин и забирай от <b>1 ⭐️</b> до <b>8 ⭐️</b> каждый день!
       </div>
 
       <div class="daily-drum-wrap">
@@ -1300,7 +1340,7 @@ APP_HTML = """<!DOCTYPE html>
     </div>
 
     <div class="panel">
-      <div style="font-size:13px;font-weight:900;margin-bottom:10px;">🎒 ВАШ ИНВЕНТАРЬ (<span id="profInvCount">1</span>)</div>
+      <div style="font-size:13px;font-weight:900;margin-bottom:10px;">🎒 ВАШ ИНВЕНТАРЬ (<span id="profInvCount">0</span>)</div>
       <div class="gifts-grid" id="profileInvGrid"></div>
     </div>
   </div>
@@ -1313,6 +1353,7 @@ tg.expand();
 
 const tgUser = tg.initDataUnsafe?.user || { id: 999999, first_name: "Игрок", username: "" };
 const refUrl = `https://t.me/UpgraderGiftGame_bot?start=ref_${tgUser.id}`;
+const STORAGE_KEY = `upg_backup_${tgUser.id}`;
 
 document.getElementById("profFullName").innerText = [tgUser.first_name, tgUser.last_name].filter(Boolean).join(" ") || "Игрок";
 document.getElementById("profUsername").innerText = tgUser.username ? `@${tgUser.username}` : "Без юзернейма";
@@ -1358,15 +1399,17 @@ const NFT_GIFTS = [
 const ALL_GIFTS = [...STANDARD_GIFTS, ...NFT_GIFTS];
 
 let state = {
-  stars: 50,
-  inventory: [STANDARD_GIFTS[0]],
+  stars: 0,
+  depositedStars: 0,
+  inventory: [],
   referrals: 0,
   dailyCd: 0,
   selectedInvIdx: 0,
-  selectedTargetId: "ring_100",
+  selectedTargetId: "cake_50",
   activeTab: "inv",
   subFilter: "all",
   spinning: false,
+  upgradingLock: false,
   dailySpinning: false,
   inProfile: false
 };
@@ -1381,7 +1424,27 @@ function notify(text) {
   t.innerText = text;
   t.style.display = "block";
   clearTimeout(window._t);
-  window._t = setTimeout(() => { t.style.display = "none"; }, 2800);
+  window._t = setTimeout(() => { t.style.display = "none"; }, 3100);
+}
+
+function saveLocalBackup() {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({
+      stars: state.stars,
+      depositedStars: state.depositedStars,
+      inventory: state.inventory
+    }));
+  } catch (e) {}
+}
+
+function loadLocalBackup() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw);
+  } catch (e) {
+    return null;
+  }
 }
 
 async function loadState() {
@@ -1389,30 +1452,67 @@ async function loadState() {
     const uname = encodeURIComponent(tgUser.username || "");
     const r = await fetch(`/api/state?user_id=${tgUser.id}&username=${uname}`);
     const d = await r.json();
-    state.stars = d.stars;
-    state.inventory = d.inventory || [];
+
+    const backup = loadLocalBackup();
+    if (d.is_new && backup && (backup.stars > 0 || (backup.inventory && backup.inventory.length > 0))) {
+      state.stars = backup.stars || 0;
+      state.depositedStars = backup.depositedStars || 0;
+      state.inventory = backup.inventory || [];
+      await saveState();
+    } else {
+      state.stars = d.stars || 0;
+      state.depositedStars = d.deposited_stars || 0;
+      state.inventory = d.inventory || [];
+      saveLocalBackup();
+    }
+
     state.referrals = d.referrals || 0;
     state.dailyCd = d.daily_cd || 0;
     if (state.selectedInvIdx >= state.inventory.length) state.selectedInvIdx = 0;
+    autoFixTargetIfNeeded();
     refreshAll();
   } catch (e) {
+    const backup = loadLocalBackup();
+    if (backup) {
+      state.stars = backup.stars || 0;
+      state.depositedStars = backup.depositedStars || 0;
+      state.inventory = backup.inventory || [];
+    }
     refreshAll();
   }
 }
 
-async function saveState(dailyUsed = false) {
+async function saveState(dailyUsed = false, addedDeposit = 0) {
+  saveLocalBackup();
   try {
-    await fetch("/api/state", {
+    const res = await fetch("/api/state", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         user_id: tgUser.id,
         stars: state.stars,
         inventory: state.inventory,
-        daily_used: dailyUsed
+        daily_used: dailyUsed,
+        added_deposit: addedDeposit
       })
     });
+    const d = await res.json();
+    if (typeof d.referrals === "number") state.referrals = d.referrals;
+    if (typeof d.deposited_stars === "number") state.depositedStars = d.deposited_stars;
+    if (typeof d.stars === "number") state.stars = d.stars;
+    saveLocalBackup();
+    updateSlotsAndWheel();
   } catch (e) {}
+}
+
+function autoFixTargetIfNeeded() {
+  const invItem = getSelectedInvItem();
+  const targetItem = getSelectedTargetItem();
+  if (!invItem) return;
+  if (!targetItem || targetItem.price <= invItem.price) {
+    const nextHigher = ALL_GIFTS.find(g => g.price > invItem.price);
+    if (nextHigher) state.selectedTargetId = nextHigher.id;
+  }
 }
 
 function openProfileView() {
@@ -1459,6 +1559,7 @@ async function activatePromo() {
     if (d.ok) {
       state.stars = d.stars;
       input.value = "";
+      saveLocalBackup();
       refreshAll();
       notify(`🎉 Промокод активирован! +${d.reward} ⭐️`);
     } else {
@@ -1486,19 +1587,39 @@ function setSubFilter(flt) {
 
 function getSelectedInvItem() {
   if (!state.inventory.length) return null;
-  return state.inventory[state.selectedInvIdx] || state.inventory[0];
+  if (state.selectedInvIdx < 0 || state.selectedInvIdx >= state.inventory.length) {
+    state.selectedInvIdx = 0;
+  }
+  return state.inventory[state.selectedInvIdx];
 }
 
 function getSelectedTargetItem() {
-  return ALL_GIFTS.find(g => g.id === state.selectedTargetId) || STANDARD_GIFTS[9];
+  return ALL_GIFTS.find(g => g.id === state.selectedTargetId) || STANDARD_GIFTS[4];
+}
+
+function updateWithdrawBanner() {
+  const needRefs = Math.max(0, 4 - state.referrals);
+  const needDep = Math.max(0, 25 - state.depositedStars);
+  const banner = document.getElementById("withdrawReqBanner");
+  if (!banner) return;
+  if (needRefs === 0 && needDep === 0) {
+    banner.innerHTML = `✅ <b>Условия вывода выполнены:</b> друзей приглашено <b>${state.referrals}/4</b>, пополнено <b>${state.depositedStars}/25 ⭐️</b>.`;
+  } else {
+    const parts = [];
+    if (needRefs > 0) parts.push(`пригласить ещё <b>${needRefs}</b> друг(а/ей) после фри-спина`);
+    if (needDep > 0) parts.push(`пополнить баланс ещё на <b>${needDep} ⭐️</b>`);
+    banner.innerHTML = `🔒 <b>Для вывода осталось:</b> ${parts.join(" и ")}.`;
+  }
 }
 
 function updateSlotsAndWheel() {
   document.getElementById("starsVal").innerText = state.stars;
   document.getElementById("profStarsBig").innerText = state.stars;
   document.getElementById("profRefsBig").innerText = state.referrals;
+  document.getElementById("profDepBig").innerText = state.depositedStars;
   document.getElementById("invBadge").innerText = state.inventory.length;
   document.getElementById("profInvCount").innerText = state.inventory.length;
+  updateWithdrawBanner();
 
   const dailyBtn = document.getElementById("dailySpinBtn");
   if (state.dailyCd > 0) {
@@ -1511,8 +1632,11 @@ function updateSlotsAndWheel() {
     dailyBtn.disabled = false;
   }
 
+  if (state.spinning || state.upgradingLock) return state._lockedChance || 0;
+
   const invItem = getSelectedInvItem();
   const targetItem = getSelectedTargetItem();
+  const upgBtn = document.getElementById("upgBtn");
 
   const leftEl = document.getElementById("leftSlot");
   if (invItem) {
@@ -1532,10 +1656,21 @@ function updateSlotsAndWheel() {
     <div class="s-price">${targetItem.price} ⭐️</div>
   `;
 
-  if (!invItem || targetItem.price <= invItem.price) {
+  if (!invItem) {
     document.getElementById("chanceText").innerText = "0.0%";
-    document.getElementById("multText").innerText = "ВЫБЕРИ ЦЕЛЬ ДОРОЖЕ";
+    document.getElementById("multText").innerText = "НЕТ ПОДАРКА";
     document.getElementById("wheelRing").style.background = "#16223b";
+    upgBtn.disabled = true;
+    upgBtn.innerText = "⚡ КУПИ ПОДАРОК В МАГАЗИНЕ";
+    return 0;
+  }
+
+  if (targetItem.price <= invItem.price) {
+    document.getElementById("chanceText").innerText = "0.0%";
+    document.getElementById("multText").innerText = "НУЖНА ЦЕЛЬ ДОРОЖЕ";
+    document.getElementById("wheelRing").style.background = "#16223b";
+    upgBtn.disabled = true;
+    upgBtn.innerText = "🚫 ВЫБЕРИ ЦЕЛЬ ДОРОЖЕ";
     return 0;
   }
 
@@ -1549,6 +1684,9 @@ function updateSlotsAndWheel() {
 
   const deg = (displayChance / 100) * 360;
   document.getElementById("wheelRing").style.background = `conic-gradient(#22c55e 0deg ${deg}deg, #16223b ${deg}deg 360deg)`;
+
+  upgBtn.disabled = false;
+  upgBtn.innerText = "⚡ УЛУЧШИТЬ ПОДАРОК";
   return displayChance;
 }
 
@@ -1560,6 +1698,7 @@ function getFilteredList() {
 
 function renderGrid() {
   const grid = document.getElementById("mainGrid");
+  const invItem = getSelectedInvItem();
 
   if (state.activeTab === "inv") {
     if (!state.inventory.length) {
@@ -1584,14 +1723,17 @@ function renderGrid() {
     }
   } else if (state.activeTab === "target") {
     const list = getFilteredList();
-    grid.innerHTML = list.map(g => `
-      <div class="gift-card ${g.isNft ? 'nft-border' : ''} ${g.id === state.selectedTargetId ? 'selected-target' : ''}" onclick="selectTarget('${g.id}')">
-        ${g.isNft ? '<div class="nft-tag">NFT</div>' : ''}
-        ${renderMedia(g)}
-        <div class="g-name">${g.name}</div>
-        <div class="g-price">${g.price} ⭐️</div>
-      </div>
-    `).join("");
+    grid.innerHTML = list.map(g => {
+      const tooCheap = invItem && g.price <= invItem.price;
+      return `
+        <div class="gift-card ${g.isNft ? 'nft-border' : ''} ${g.id === state.selectedTargetId ? 'selected-target' : ''} ${tooCheap ? 'invalid-target' : ''}" onclick="selectTarget('${g.id}')">
+          ${g.isNft ? '<div class="nft-tag">NFT</div>' : ''}
+          ${renderMedia(g)}
+          <div class="g-name">${g.name}</div>
+          <div class="g-price">${g.price} ⭐️</div>
+        </div>
+      `;
+    }).join("");
   } else if (state.activeTab === "shop") {
     const list = getFilteredList();
     grid.innerHTML = list.map(g => `
@@ -1631,22 +1773,30 @@ function refreshAll() {
 }
 
 function upgradeFromProfile(idx) {
+  if (state.spinning || state.upgradingLock) return;
   state.selectedInvIdx = idx;
   state.activeTab = "inv";
+  autoFixTargetIfNeeded();
   showMainView();
   notify("Подарок выбран для апгрейда!");
 }
 
 async function withdrawGift(idx) {
+  if (state.spinning || state.upgradingLock) return;
   const item = state.inventory[idx];
   if (!item) return;
 
-  state.inventory.splice(idx, 1);
-  if (state.selectedInvIdx >= state.inventory.length) state.selectedInvIdx = 0;
-  refreshAll();
-  await saveState();
+  const needRefs = Math.max(0, 4 - state.referrals);
+  const needDep = Math.max(0, 25 - state.depositedStars);
+  if (needRefs > 0 || needDep > 0) {
+    const msgs = [];
+    if (needRefs > 0) msgs.push(`пригласи ещё ${needRefs} друг(а/ей) после фри-спина`);
+    if (needDep > 0) msgs.push(`пополни баланс ещё на ${needDep} ⭐️`);
+    notify(`🔒 Для вывода нужно: ${msgs.join(" и ")}`);
+    return;
+  }
 
-  notify("⏳ Отправляем подарок в Telegram...");
+  state.upgradingLock = true;
   try {
     const res = await fetch("/api/withdraw", {
       method: "POST",
@@ -1654,36 +1804,62 @@ async function withdrawGift(idx) {
       body: JSON.stringify({
         user_id: tgUser.id,
         username: tgUser.username || tgUser.first_name || "Игрок",
+        inv_idx: idx,
         gift_name: item.name,
         gift_price: item.price,
         gift_emoji: item.emoji || "🎁"
       })
     });
     const d = await res.json();
+    if (!d.ok) {
+      notify(d.error || "Условия вывода не выполнены");
+      return;
+    }
+    if (Array.isArray(d.inventory)) {
+      state.inventory = d.inventory;
+    } else {
+      state.inventory.splice(idx, 1);
+    }
+    if (state.selectedInvIdx >= state.inventory.length) state.selectedInvIdx = 0;
+    autoFixTargetIfNeeded();
+    saveLocalBackup();
+    refreshAll();
     if (d.sent) {
       notify(`✅ Подарок ${item.name} отправлен тебе в чат с ботом!`);
     } else {
       notify(`📤 Заявка на вывод ${item.name} принята!`);
     }
   } catch (e) {
-    notify(`📤 Заявка на вывод ${item.name} отправлена!`);
+    notify("Ошибка при отправке заявки на вывод");
+  } finally {
+    state.upgradingLock = false;
   }
 }
 
 function selectInv(idx) {
-  if (state.spinning) return;
+  if (state.spinning || state.upgradingLock) return;
   state.selectedInvIdx = idx;
+  autoFixTargetIfNeeded();
   refreshAll();
 }
 
 function selectTarget(id) {
-  if (state.spinning) return;
+  if (state.spinning || state.upgradingLock) return;
+  const invItem = getSelectedInvItem();
+  const target = ALL_GIFTS.find(g => g.id === id);
+  if (!target) return;
+
+  if (invItem && target.price <= invItem.price) {
+    notify("Нельзя выбрать одинаковый или более дешёвый подарок!");
+    return;
+  }
+
   state.selectedTargetId = id;
   refreshAll();
 }
 
 function buyGift(id) {
-  if (state.spinning) return;
+  if (state.spinning || state.upgradingLock) return;
   const gift = ALL_GIFTS.find(g => g.id === id);
   if (!gift) return;
   if (state.stars < gift.price) {
@@ -1693,25 +1869,27 @@ function buyGift(id) {
   state.stars = Math.round((state.stars - gift.price) * 100) / 100;
   state.inventory.unshift({ ...gift });
   state.selectedInvIdx = 0;
+  autoFixTargetIfNeeded();
   notify(`Куплен ${gift.name} за ${gift.price} ⭐️!`);
   refreshAll();
   saveState();
 }
 
 function sellGift(idx) {
-  if (state.spinning) return;
+  if (state.spinning || state.upgradingLock) return;
   const item = state.inventory[idx];
   if (!item) return;
   state.inventory.splice(idx, 1);
   state.stars = Math.round((state.stars + item.price) * 100) / 100;
   if (state.selectedInvIdx >= state.inventory.length) state.selectedInvIdx = 0;
+  autoFixTargetIfNeeded();
   notify(`Продано: +${item.price} ⭐️`);
   refreshAll();
   saveState();
 }
 
 async function runUpgrade() {
-  if (state.spinning) return;
+  if (state.spinning || state.upgradingLock) return;
   const invItem = getSelectedInvItem();
   const targetItem = getSelectedTargetItem();
 
@@ -1720,17 +1898,24 @@ async function runUpgrade() {
     switchTab("shop");
     return;
   }
-  if (targetItem.price <= invItem.price) {
-    notify("Выбери цель дороже твоего подарка!");
+  if (!targetItem || targetItem.price <= invItem.price) {
+    notify("Нельзя крутить одинаковый или дешёвый подарок!");
     switchTab("target");
     return;
   }
 
   const displayChance = updateSlotsAndWheel();
+  if (displayChance <= 0) return;
+
   state.spinning = true;
-  document.getElementById("upgBtn").disabled = true;
+  state.upgradingLock = true;
+  state._lockedChance = displayChance;
+  const upgBtn = document.getElementById("upgBtn");
+  upgBtn.disabled = true;
+  upgBtn.innerText = "🎡 КРУТИМ...";
 
   let isWin = false;
+  let serverInv = null;
   try {
     const res = await fetch("/api/upgrade", {
       method: "POST",
@@ -1749,14 +1934,10 @@ async function runUpgrade() {
     });
     const d = await res.json();
     isWin = !!d.win;
-    state._pendingInventory = d.inventory;
+    if (Array.isArray(d.inventory)) serverInv = d.inventory;
   } catch (e) {
     isWin = false;
   }
-
-  state.inventory.splice(state.selectedInvIdx, 1);
-  if (state.selectedInvIdx >= state.inventory.length) state.selectedInvIdx = 0;
-  refreshAll();
 
   const winDeg = (displayChance / 100) * 360;
   const stopAngle = isWin
@@ -1775,15 +1956,18 @@ async function runUpgrade() {
 
   setTimeout(() => {
     state.spinning = false;
-    document.getElementById("upgBtn").disabled = false;
+    state.upgradingLock = false;
+    state._lockedChance = 0;
 
-    if (Array.isArray(state._pendingInventory)) {
-      state.inventory = state._pendingInventory;
-      state._pendingInventory = null;
-    } else if (isWin) {
-      state.inventory.unshift({ ...targetItem });
+    if (serverInv) {
+      state.inventory = serverInv;
+    } else {
+      state.inventory.splice(state.selectedInvIdx, 1);
+      if (isWin) state.inventory.unshift({ ...targetItem });
     }
     state.selectedInvIdx = 0;
+    autoFixTargetIfNeeded();
+    saveLocalBackup();
 
     if (isWin) {
       notify(`🎉 УСПЕХ! Выигран ${targetItem.name} (${targetItem.price} ⭐️)!`);
@@ -1863,7 +2047,7 @@ function spinDailyBonus() {
     state.dailySpinning = false;
     state.stars = Math.round((state.stars + wonStars) * 100) / 100;
     refreshAll();
-    saveState(true);
+    saveState(true, 0);
     notify(`🎉 Выпало +${wonStars} ⭐️ в ежедневном барабане!`);
   }, 4300);
 }
@@ -1876,7 +2060,9 @@ async function buyStars(amount) {
       tg.openInvoice(d.link, (status) => {
         if (status === "paid") {
           state.stars += amount;
+          state.depositedStars += amount;
           refreshAll();
+          saveState(false, amount);
           notify(`✅ Баланс пополнен на +${amount} ⭐️!`);
         }
       });
@@ -1954,20 +2140,49 @@ async def api_set_state(request):
     stars = float(body.get("stars", 0))
     inv = json.dumps(body.get("inventory", []))
     daily_used = bool(body.get("daily_used", False))
+    added_deposit = max(0.0, float(body.get("added_deposit", 0) or 0))
 
-    await get_user_data(uid)
+    data = await get_user_data(uid)
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
-            "UPDATE users SET stars = ?, inventory = ? WHERE user_id = ?",
-            (round(stars, 2), inv, uid),
+            """
+            UPDATE users
+            SET stars = ?,
+                inventory = ?,
+                deposited_stars = ROUND(deposited_stars + ?, 2)
+            WHERE user_id = ?
+            """,
+            (round(stars, 2), inv, round(added_deposit, 2), uid),
         )
         if daily_used:
+            now_ts = int(time.time())
             await db.execute(
                 "UPDATE users SET last_daily_spin = ? WHERE user_id = ?",
-                (int(time.time()), uid),
+                (now_ts, uid),
             )
+            cur = await db.execute("SELECT referrer_id, ref_counted FROM users WHERE user_id = ?", (uid,))
+            ref_row = await cur.fetchone()
+            if ref_row and ref_row[0] is not None and int(ref_row[1] or 0) == 0:
+                ref_uid = int(ref_row[0])
+                await db.execute("UPDATE users SET ref_counted = 1 WHERE user_id = ?", (uid,))
+                await db.execute(
+                    """
+                    UPDATE users
+                    SET referrals_count = referrals_count + 1,
+                        stars = ROUND(stars + ?, 2)
+                    WHERE user_id = ?
+                    """,
+                    (REF_SPIN_BONUS_STARS, ref_uid),
+                )
         await db.commit()
-    return web.json_response({"ok": True})
+
+    updated = await get_user_data(uid)
+    return web.json_response({
+        "ok": True,
+        "stars": updated["stars"],
+        "deposited_stars": updated["deposited_stars"],
+        "referrals": updated["referrals"],
+    })
 
 
 async def api_upgrade(request):
@@ -1991,16 +2206,22 @@ async def api_upgrade(request):
     inv = data["inventory"]
     rig_mode = data["rig_mode"]
 
-    if 0 <= inv_idx < len(inv):
-        inv.pop(inv_idx)
+    if not (0 <= inv_idx < len(inv)):
+        return web.json_response({"ok": False, "win": False, "inventory": inv})
 
-    # Расчёт результата с учётом подкрута админа
+    source_item = inv[inv_idx]
+    if target_price <= float(source_item.get("price", 0)):
+        return web.json_response({"ok": False, "win": False, "inventory": inv})
+
+    inv.pop(inv_idx)
+
     if rig_mode == "lose0":
         is_win = False
     elif rig_mode == "win100":
         is_win = True
     else:
-        can_win_item = (not target_is_nft and target_price <= 100)
+        # Без win100 не выпадает ничего дороже 50 ⭐️ (включая подарки > 50 ⭐️ и NFT)
+        can_win_item = (not target_is_nft and target_price <= MAX_NORMAL_WIN_PRICE)
         if not can_win_item:
             is_win = False
         else:
@@ -2058,9 +2279,38 @@ async def api_withdraw(request):
     body = await request.json()
     uid = int(body.get("user_id", 0))
     uname = body.get("username", "Игрок")
-    gname = body.get("gift_name", "Подарок")
-    gprice = int(body.get("gift_price", 0))
-    gemoji = body.get("gift_emoji", "🎁")
+    inv_idx = int(body.get("inv_idx", -1))
+
+    data = await get_user_data(uid)
+    inv = data["inventory"]
+    refs = data["referrals"]
+    dep = data["deposited_stars"]
+
+    need_refs = max(0, WITHDRAW_MIN_REFERRALS - refs)
+    need_dep = max(0.0, WITHDRAW_MIN_DEPOSIT - dep)
+    if need_refs > 0 or need_dep > 0:
+        parts = []
+        if need_refs > 0:
+            parts.append(f"пригласить ещё {need_refs} друг(а/ей) после фри-спина")
+        if need_dep > 0:
+            dep_str = int(need_dep) if need_dep.is_integer() else need_dep
+            parts.append(f"пополнить баланс ещё на {dep_str} ⭐️")
+        return web.json_response({
+            "ok": False,
+            "error": f"Для вывода нужно: {' и '.join(parts)}"
+        })
+
+    if not (0 <= inv_idx < len(inv)):
+        return web.json_response({"ok": False, "error": "Подарок не найден в инвентаре"})
+
+    item = inv.pop(inv_idx)
+    gname = item.get("name", "Подарок")
+    gprice = int(item.get("price", 0))
+    gemoji = item.get("emoji", "🎁")
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET inventory = ? WHERE user_id = ?", (json.dumps(inv), uid))
+        await db.commit()
 
     if not TELEGRAM_GIFT_IDS:
         await refresh_telegram_gifts()
@@ -2097,6 +2347,8 @@ async def api_withdraw(request):
                 text=(
                     f"📤 <b>ЗАЯВКА НА РУЧНОЙ ВЫВОД ПОДАРКА</b>\n\n"
                     f"👤 Игрок: @{uname} (ID: <code>{uid}</code>)\n"
+                    f"👥 Рефералов (с фри-спином): <b>{refs}</b>\n"
+                    f"💳 Пополнено звёзд: <b>{dep} ⭐️</b>\n"
                     f"🎁 Подарок: <b>{gname}</b> ({gprice} ⭐️)\n"
                     f"ℹ️ Причина авто-отправки: <code>{fail_reason or 'нужен ручной перевод'}</code>"
                 ),
@@ -2105,7 +2357,7 @@ async def api_withdraw(request):
         except Exception:
             pass
 
-    return web.json_response({"ok": True, "sent": sent_ok})
+    return web.json_response({"ok": True, "sent": sent_ok, "inventory": inv})
 
 
 async def api_invoice(request):
