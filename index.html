@@ -1,0 +1,1187 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>UpgraderGift</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M15 1 3 14h8l-2 9 12-13h-8Z"/></symbol>
+  <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 2l3.12 6.35 7 1.02-5.06 4.94 1.2 6.97L12 18l-6.26 3.28 1.2-6.97-5.06-4.94 7-1.02Z"/></symbol>
+  <symbol id="i-user" viewBox="0 0 24 24"><path d="M16 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21v-2a5 5 0 0 1 5-5h6a5 5 0 0 1 5 5v2"/></symbol>
+  <symbol id="i-users" viewBox="0 0 24 24"><path d="M12 7a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0M2 20v-2a5 5 0 0 1 5-5h3a5 5 0 0 1 5 5v2H2M16 5a3 3 0 1 1 0 6m1 3a5 5 0 0 1 5 5v1h-4"/></symbol>
+  <symbol id="i-tag" viewBox="0 0 24 24"><path d="M3 12 13 2h7l2 2v7L12 21a2 2 0 0 1-3 0l-6-6a2 2 0 0 1 0-3ZM17 7h.01"/></symbol>
+  <symbol id="i-right" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="m9 15 6-6m-5 0 4-4a4 4 0 0 1 6 6l-4 4m-2 0-4 4a4 4 0 0 1-6-6l4-4"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 9h12v13H9zM5 16H3V3h12v2"/></symbol>
+  <symbol id="i-share" viewBox="0 0 24 24"><path d="M14 4v5C7 9 3 13 2 21c3-4 7-6 12-6v5l8-8Z"/></symbol>
+  <symbol id="i-gift" viewBox="0 0 24 24"><path d="M2 8h20v4H2zM4 12v9h16v-9m-8-4v13m0-13C11 0 3 1 5 6q1 2 7 2c1-8 9-7 7-2q-1 2-7 2"/></symbol>
+  <symbol id="i-coins" viewBox="0 0 24 24"><path d="M3 16a5 2 0 1 0 10 0 5 2 0 1 0-10 0v4a5 2 0 0 0 10 0v-4M9 5a6 2.5 0 1 0 12 0 6 2.5 0 1 0-12 0v6m12-6v12q0 2-5 2m-7-10q4 4 12 0m-5 5q4 0 5-2"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><path d="M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 6v6l4 2"/></symbol>
+  <symbol id="i-box" viewBox="0 0 24 24"><path d="m12 2 10 5v10l-10 5-10-5V7ZM2 7l10 5 10-5m-10 5v10"/></symbol>
+  <symbol id="i-heart" viewBox="0 0 24 24"><path d="M12 21 3 12A5.8 5.8 0 0 1 12 5a5.8 5.8 0 0 1 9 7Z"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 5 5 9-10"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><path d="M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3"/></symbol>
+  <symbol id="i-dice" viewBox="0 0 24 24"><path d="m12 2 10 5v10l-10 5-10-5V7ZM2 7l10 5 10-5m-10 5v10M12 7h.1M5 11h.1M9 17h.1M15 17h.1M19 11h.1M17 14h.1"/></symbol>
+</svg>
+
+<div class="toast" role="status" id="toast"></div>
+<div class="modal-backdrop" id="topupModal" onclick="if(event.target===this)closeTopupModal()">
+  <section class="panel modal-card" role="dialog" aria-modal="true" aria-label="Пополнение">
+    <div class="modal-head"><h2><svg class="ico coins" aria-hidden="true"><use href="#i-coins"/></svg> Пополнить баланс</h2><button class="modal-close" aria-label="Закрыть" onclick="closeTopupModal()">×</button></div>
+    <div class="topup-grid">
+      <button onclick="buyStars(25)">+25 <svg class="ico gold" aria-hidden="true"><use href="#i-star"/></svg></button>
+      <button onclick="buyStars(50)">+50 <svg class="ico gold" aria-hidden="true"><use href="#i-star"/></svg></button>
+      <button onclick="buyStars(150)">+150 <svg class="ico gold" aria-hidden="true"><use href="#i-star"/></svg></button>
+      <button onclick="buyStars(500)">+500 <svg class="ico gold" aria-hidden="true"><use href="#i-star"/></svg></button>
+    </div>
+    <form class="promo-row" onsubmit="event.preventDefault();buyCustomStars()">
+      <input type="number" required min="1" max="100000" inputmode="numeric" aria-label="Количество звёзд" class="field" id="customTopupInput" placeholder="Своя сумма">
+      <button class="gold-btn">Оплатить <svg class="ico right" aria-hidden="true"><use href="#i-right"/></svg></button>
+    </form>
+  </section>
+</div>
+
+<div class="app-wrap">
+  <header class="top-bar panel">
+    <button class="logo" onclick="showMainView()" aria-label="Главная"><svg class="ico bolt" aria-hidden="true"><use href="#i-bolt"/></svg> <span>UPGRADER<em>GIFT</em></span></button>
+    <button class="profile-btn" id="topProfBtn" onclick="toggleProfileView()" aria-label="Профиль или игра"><svg class="ico user" aria-hidden="true"><use href="#i-user"/></svg> <span>Профиль</span></button>
+    <button class="bal-pill" onclick="openTopupModal()" aria-label="Пополнить баланс"><svg class="ico gold" aria-hidden="true"><use href="#i-star"/></svg> <span id="starsVal">0</span><span class="plus-btn">+</span></button>
+  </header>
+
+  <div id="mainScreen">
+    <div class="duel-row">
+      <button class="slot-card active-left" id="leftSlot" onclick="switchTab(state.inventory.length ? 'inv' : 'shop')"></button>
+      <div class="duel-arrow"><svg class="ico right" aria-hidden="true"><use href="#i-right"/></svg></div>
+      <button class="slot-card active-right" id="rightSlot" onclick="switchTab('target')"></button>
+    </div>
+
+    <div class="wheel-stage">
+      <div class="outer-ticks"></div>
+      <div class="wheel-backdrop-disc"></div>
+      <div class="wheel-ring" id="wheelRing"></div>
+      <div class="arrow-rotor" id="arrowRotor">
+        <div class="bottom-pointer"></div>
+      </div>
+      <div class="wheel-inner">
+        <div id="chanceText">0.00%</div>
+        <div id="multText">ВЫБЕРИ ПРЕДМЕТ</div>
+      </div>
+    </div>
+
+    <div class="presets-card">
+      <div class="presets-row">
+        <button class="preset-btn" id="preset-x2" onclick="selectPreset('mult', 2)">x2</button>
+        <button class="preset-btn" id="preset-x4" onclick="selectPreset('mult', 4)">x4</button>
+        <button class="preset-btn" id="preset-x5" onclick="selectPreset('mult', 5)">x5</button>
+        <button class="preset-btn" id="preset-x8" onclick="selectPreset('mult', 8)">x8</button>
+        <button class="preset-btn" id="preset-30" onclick="selectPreset('chance', 30)">30%</button>
+        <button class="preset-btn" id="preset-50" onclick="selectPreset('chance', 50)">50%</button>
+        <button class="preset-btn" id="preset-75" onclick="selectPreset('chance', 75)">75%</button>
+      </div>
+      <div class="preset-hint" id="presetHint">Выбор множителя или шанса подбирает цель</div>
+    </div>
+
+    <button class="btn-upgrade" id="upgBtn" onclick="runUpgrade()" disabled>⚡ Выбери предмет и цель</button>
+
+    <div class="tabs-bar">
+      <button class="tab-btn active" id="tab-inv" onclick="switchTab('inv')">Инвентарь (<span id="invBadge">0</span>)</button>
+      <button class="tab-btn" id="tab-target" onclick="switchTab('target')">Цель</button>
+      <button class="tab-btn" id="tab-shop" onclick="switchTab('shop')">Магазин</button>
+    </div>
+
+    <div class="filter-pills" id="subFilterBar" style="display:none;">
+      <button class="f-pill active" id="flt-all" onclick="setSubFilter('all')">Все</button>
+      <button class="f-pill" id="flt-std" onclick="setSubFilter('std')">Обычные</button>
+      <button class="f-pill" id="flt-nft" onclick="setSubFilter('nft')">NFT</button>
+    </div>
+
+    <div class="panel">
+      <div class="gifts-grid" id="mainGrid"></div>
+    </div>
+
+    <div class="dop-bar-card">
+      <div class="dop-header">
+        <span class="dop-title">Бонус за активность</span>
+        <span class="dop-pct" id="dopPctText">0%</span>
+      </div>
+      <div class="dop-track">
+        <div class="dop-fill" id="dopFillBar"></div>
+      </div>
+      <div class="dop-footer">
+        <span id="dopInfoText">Прогресс за активность и пополнения</span>
+        <button class="dop-claim-btn" id="dopClaimBtn" onclick="claimDopBonus()" disabled>Забрать +10 ⭐️</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="profileScreen" style="display:none">
+    <section class="panel profile">
+      <div class="identity">
+        <div id="profAvatarBox"><svg class="ico user" aria-hidden="true"><use href="#i-user"/></svg></div>
+        <div class="person">
+          <h1 id="profFullName">Игрок</h1>
+          <div id="profUsername"></div>
+          <div class="uid">ID: <span id="profIdText"></span></div>
+        </div>
+      </div>
+      <div class="stats">
+        <div class="stat balance"><svg class="ico star" aria-hidden="true"><use href="#i-star"/></svg> <div>Баланс<strong><span id="profStarsBig">0</span> <svg class="ico gold" aria-hidden="true"><use href="#i-star"/></svg></strong></div></div>
+        <div class="stat"><svg class="ico users" aria-hidden="true"><use href="#i-users"/></svg> <div>Рефералов<strong id="profRefsBig">0</strong></div></div>
+      </div>
+      <div class="req-banner" id="withdrawReqBanner"></div>
+    </section>
+
+    <section class="actions">
+      <label for="promoCodeInput">Промокод</label>
+      <form class="promo-row" onsubmit="event.preventDefault();activatePromo()">
+        <div class="field"><svg class="ico tag" aria-hidden="true"><use href="#i-tag"/></svg> <input id="promoCodeInput" autocomplete="off" placeholder="Введи код" maxlength="64"></div>
+        <button class="gold-btn">Активировать <svg class="ico right" aria-hidden="true"><use href="#i-right"/></svg></button>
+      </form>
+      <div class="label">Реферальная ссылка</div>
+      <div class="ref-row">
+        <div class="field"><svg class="ico link" aria-hidden="true"><use href="#i-link"/></svg> <span id="refLinkText"></span></div>
+        <button aria-label="Скопировать ссылку" onclick="copyRefLink()"><svg class="ico copy" aria-hidden="true"><use href="#i-copy"/></svg></button>
+        <button aria-label="Поделиться ссылкой" onclick="inviteFriend()"><svg class="ico share" aria-hidden="true"><use href="#i-share"/></svg></button>
+      </div>
+      <button class="violet friend" onclick="claimFriendGift()"><svg class="ico gift" aria-hidden="true"><use href="#i-gift"/></svg> Проверить награды за друзей</button>
+      <div class="deposited"><svg class="ico coins" aria-hidden="true"><use href="#i-coins"/></svg> Пополнено: <b><span id="profDepBig">0</span> / 25 <svg class="ico gold" aria-hidden="true"><use href="#i-star"/></svg></b></div>
+      <div class="topup-grid">
+        <button onclick="buyStars(50)">+50 <svg class="ico gold" aria-hidden="true"><use href="#i-star"/></svg></button>
+        <button onclick="buyStars(150)">+150 <svg class="ico gold" aria-hidden="true"><use href="#i-star"/></svg></button>
+        <button onclick="buyStars(500)">+500 <svg class="ico gold" aria-hidden="true"><use href="#i-star"/></svg></button>
+        <button onclick="buyStars(1500)">+1500 <svg class="ico gold" aria-hidden="true"><use href="#i-star"/></svg></button>
+      </div>
+    </section>
+
+    <section class="panel daily">
+      <div class="daily-title"><svg class="ico dice" aria-hidden="true"><use href="#i-dice"/></svg> <div><h2>Ежедневная рулетка</h2>
+        <p>Раз в сутки можно получить один из бонусов.</p></div>
+        <span><svg class="ico clock" aria-hidden="true"><use href="#i-clock"/></svg> 24 часа</span>
+      </div>
+      <div class="daily-drum-wrap" aria-hidden="true">
+        <div class="daily-tape" id="dailyTape"></div>
+        <div class="marker"></div>
+      </div>
+      <button class="violet" id="dailySpinBtn" onclick="spinDailyBonus()">Крутить рулетку</button>
+    </section>
+
+    <details class="panel inventory" open>
+      <summary><svg class="ico box" aria-hidden="true"><use href="#i-box"/></svg> <h2>Инвентарь (<span id="profInvCount">0</span>)</h2><span id="emptyLabel">Пусто</span><svg class="ico right" aria-hidden="true"><use href="#i-right"/></svg></summary>
+      <div class="gifts-grid" id="profileInvGrid"></div>
+    </details>
+  </div>
+</div>
+
+<script>
+const tg = window.Telegram.WebApp;
+const reducedMotion = () => window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+tg.ready();
+tg.expand();
+if (tg.isVersionAtLeast?.("6.9")) {
+  tg.setHeaderColor?.("#0d0d19");
+  tg.setBackgroundColor?.("#0b0b15");
+}
+tg.BackButton?.onClick(()=> {
+  if (document.getElementById("topupModal").classList.contains("open")) closeTopupModal();
+  else showMainView();
+});
+
+const tgUser = tg.initDataUnsafe?.user || {};
+const refUrl = 'https://t.me/__BOT__?start=ref_' + tgUser.id;
+
+function operationId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), x=>x.toString(16).padStart(2,"0")).join("");
+}
+
+async function api(url, options={}, key=operationId()) {
+  const headers = {...options.headers, "X-Telegram-Init-Data": tg.initData || "", "Idempotency-Key": key};
+  for (let n=0; n<2; n++) {
+    const controller = new AbortController();
+    const timer = setTimeout(()=>controller.abort(),15000);
+    try {
+      const response = await fetch(url,{...options,headers,signal:controller.signal,cache:"no-store"});
+      if (response.status===401) return {json:async()=>({ok:false,error:"Перезапусти приложение в Telegram"})};
+      if (!response.ok) throw Error("Проверяем состояние операции");
+      const result = await response.json();
+      return {json:async()=>result};
+    } catch (e) {
+      if (n || url.startsWith("/api/invoice")) throw e;
+    } finally { clearTimeout(timer); }
+  }
+}
+
+
+document.getElementById("profFullName").innerText = [tgUser.first_name, tgUser.last_name].filter(Boolean).join(" ") || "Игрок";
+document.getElementById("profUsername").innerText = tgUser.username ? `@${tgUser.username}` : "Без юзернейма";
+document.getElementById("profIdText").innerText = tgUser.id;
+document.getElementById("refLinkText").innerText = refUrl;
+
+if (tgUser.photo_url) {
+  const avatar = document.createElement("img");
+  avatar.onerror = ()=>{avatar.parentElement.textContent = (tgUser.first_name || "U")[0];};
+  avatar.src = tgUser.photo_url;
+  document.getElementById("profAvatarBox").replaceChildren(avatar);
+} else if (tgUser.first_name) {
+  document.getElementById("profAvatarBox").innerText = tgUser.first_name[0].toUpperCase();
+}
+
+const STANDARD_GIFTS = __STANDARD__;
+const NFT_GIFTS = __NFT__;
+const ALL_GIFTS = [...STANDARD_GIFTS, ...NFT_GIFTS];
+
+const PRESET_DEFS = [
+  { key: "x2", type: "mult", val: 2 },
+  { key: "x4", type: "mult", val: 4 },
+  { key: "x5", type: "mult", val: 5 },
+  { key: "x8", type: "mult", val: 8 },
+  { key: "30", type: "chance", val: 30 },
+  { key: "50", type: "chance", val: 50 },
+  { key: "75", type: "chance", val: 75 }
+];
+
+let state = {
+  readVersion:0, availableNft:new Set(),
+  stars: 0,
+  depositedStars: 0,
+  inventory: [],
+  referrals: 0,
+  dailyCd: 0,
+  dopProgress: 0,
+  selectedInvIdx: 0,
+  selectedTargetId: "cake_50",
+  activePresetKey: null,
+  activeTab: "inv",
+  subFilter: "all",
+  spinning: false,
+  upgradingLock: false,
+  dailySpinning: false,
+  inProfile: false,
+  currentRotorDeg: 0
+};
+
+setInterval(() => {
+  if (state.dailyCd > 0 && !state.dailySpinning) {
+    state.dailyCd = Math.max(0, state.dailyCd - 1);
+    if (state.inProfile) updateDailyButton();
+  }
+}, 1000);
+
+function resolveGiftSrc(item) {
+  if (item.img) return item.img;
+  if (item.id) {
+    const cleanSlug = item.id.replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
+    const matched = ALL_GIFTS.find(g => g.id === item.id || g.id.replace(/[^a-zA-Z0-9]/g, "") === cleanSlug);
+    if (matched && matched.img) return matched.img;
+  }
+  return "";
+}
+
+function renderMedia(item, isSlot = false) {
+  const src = resolveGiftSrc(item);
+  const fbEmoji = item.emoji || "🎁";
+  if (src) {
+    return `<img loading="lazy" decoding="async" class="cutout-img" src="${src}" alt="" onerror="this.hidden=true;this.nextElementSibling.hidden=false"><span hidden class="${isSlot ? 'slot-emoji' : 'card-emoji'}">${fbEmoji}</span>`;
+  }
+  return `<div class="${isSlot ? 'slot-emoji' : 'card-emoji'}">${fbEmoji}</div>`;
+}
+
+function notify(text) {
+  const t = document.getElementById("toast");
+  t.innerText = text;
+  t.style.display = "block";
+  clearTimeout(window._t);
+  window._t = setTimeout(() => { t.style.display = "none"; }, 3000);
+}
+
+function openTopupModal() {
+  tg.BackButton?.show();
+  document.getElementById("topupModal").classList.add("open");
+  document.querySelector(".modal-close")?.focus();
+}
+
+function closeTopupModal() {
+  if (!state.inProfile) tg.BackButton?.hide();
+  document.getElementById("topupModal").classList.remove("open");
+}
+
+document.addEventListener("keydown",event=>{
+  if (event.key === "Escape") closeTopupModal();
+});
+
+function buyCustomStars() {
+  const inp = document.getElementById("customTopupInput");
+  const amt = parseInt((inp.value || "").trim(), 10);
+  if (!amt || amt < 1 || amt > 100000) {
+    notify("Введи число от 1 до 100000");
+    return;
+  }
+  buyStars(amt);
+}
+
+async function loadState() {
+  try {
+    const version = ++state.readVersion;
+    const r = await api("/api/state");
+    const d = await r.json();
+    if (version !== state.readVersion) return;
+    if (d.error) throw Error(d.error);
+    state.availableNft = new Set(d.available_nft || []);
+
+    state.stars = d.stars || 0;
+    state.depositedStars = d.deposited_stars || 0;
+    state.inventory = d.inventory || [];
+    state.referrals = d.referrals || 0;
+    state.dailyCd = d.daily_cd || 0;
+    state.dopProgress = typeof d.dop_progress === "number" ? d.dop_progress : 0;
+
+    if (state.selectedInvIdx >= state.inventory.length) state.selectedInvIdx = 0;
+    autoFixTargetIfNeeded();
+    refreshAll();
+  } catch (e) {
+    refreshAll();
+    notify(e.message || "Не удалось обновить данные");
+  }
+}
+
+function updateDopBarUI() {
+  const prog = Math.max(0, Math.min(100, Number(state.dopProgress || 0)));
+  const pctEl = document.getElementById("dopPctText");
+  const fillEl = document.getElementById("dopFillBar");
+  const claimBtn = document.getElementById("dopClaimBtn");
+  const infoEl = document.getElementById("dopInfoText");
+
+  if (pctEl) pctEl.innerText = `${prog}%`;
+  if (fillEl) fillEl.style.width = `${prog}%`;
+  if (claimBtn) claimBtn.disabled = prog < 100;
+  if (infoEl) {
+    infoEl.innerText = prog >= 100
+      ? "Доступен бонус +10 ⭐️"
+      : "Прогресс за активность и пополнения";
+  }
+}
+
+async function claimDopBonus() {
+  if (state.dopProgress < 100 || state.dailySpinning || state.upgradingLock) return;
+  try {
+    const res = await api("/api/dop-claim", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: tgUser.id })
+    });
+    const d = await res.json();
+    if (d.ok) {
+      state.stars = d.stars;
+      state.dopProgress = d.dop_progress;
+      refreshAll();
+      notify("Бонус +10 ⭐️ зачислен");
+    } else {
+      notify(d.error || "Шкала ещё не заполнена");
+    }
+  } catch (e) {
+    notify("Ошибка запроса");
+  }
+}
+
+function calcChanceForPair(invPrice, targetPrice) {
+  if (!invPrice || !targetPrice || targetPrice <= invPrice) return 0;
+  let c = Math.round(invPrice * 8500 / targetPrice) / 100;
+  if (c > 80) c = 80;
+  if (c < 1.2) c = 1.2;
+  return Math.round(c * 100) / 100;
+}
+
+function getBottomGreenRange(chancePct) {
+  const arcDeg = chancePct > 0 ? chancePct * 3.6 : 0;
+  const half = arcDeg / 2;
+  return {
+    arcDeg,
+    half,
+    startDeg: 180 - half,
+    endDeg: 180 + half
+  };
+}
+
+function findGiftForPreset(invPrice, preset) {
+  const higher = ALL_GIFTS.filter(g => g.price > invPrice && inStock(g));
+  if (!higher.length) return null;
+
+  if (preset.type === "mult") {
+    const desiredPrice = invPrice * preset.val;
+    const candidates = higher.filter(g => g.price >= desiredPrice * 0.72 && g.price <= desiredPrice * 1.45);
+    if (!candidates.length) return null;
+    candidates.sort((a, b) => Math.abs(a.price - desiredPrice) - Math.abs(b.price - desiredPrice));
+    return candidates[0];
+  }
+
+  if (preset.type === "chance") {
+    const desiredChance = preset.val;
+    const candidates = higher.filter(g => Math.abs(calcChanceForPair(invPrice, g.price) - desiredChance) <= 12);
+    if (!candidates.length) return null;
+    candidates.sort((a, b) => Math.abs(calcChanceForPair(invPrice, a.price) - desiredChance) - Math.abs(calcChanceForPair(invPrice, b.price) - desiredChance));
+    return candidates[0];
+  }
+
+  return null;
+}
+
+function applyActivePresetToTarget() {
+  const hintEl = document.getElementById("presetHint");
+  const invItem = getSelectedInvItem();
+
+  PRESET_DEFS.forEach(p => {
+    const btn = document.getElementById(`preset-${p.key}`);
+    if (!btn) return;
+    const available = !!(invItem && findGiftForPreset(invItem.price, p));
+    btn.disabled = !available;
+    if (!available && state.activePresetKey === p.key) {
+      state.activePresetKey = null;
+    }
+    btn.classList.toggle("active", available && state.activePresetKey === p.key);
+  });
+
+  if (!state.activePresetKey) {
+    if (hintEl) {
+      hintEl.innerText = invItem
+        ? "Выбор множителя или шанса подбирает цель"
+        : "Выбери подарок в инвентаре";
+    }
+    return;
+  }
+
+  const preset = PRESET_DEFS.find(p => p.key === state.activePresetKey);
+  if (!invItem || !preset) {
+    state.activePresetKey = null;
+    return;
+  }
+
+  const matchedGift = findGiftForPreset(invItem.price, preset);
+  if (!matchedGift) {
+    state.activePresetKey = null;
+    return;
+  }
+
+  state.selectedTargetId = matchedGift.id;
+  if (hintEl) {
+    hintEl.innerText = `${preset.key.toUpperCase()} → ${matchedGift.name} (${matchedGift.price} ⭐️)`;
+  }
+}
+
+function selectPreset(type, val) {
+  if (state.spinning || state.upgradingLock || state.dailySpinning) return;
+  const key = type === "mult" ? `x${val}` : `${val}`;
+  const invItem = getSelectedInvItem();
+  if (!invItem) return;
+
+  const preset = PRESET_DEFS.find(p => p.key === key);
+  const matched = findGiftForPreset(invItem.price, preset);
+  if (!matched) return;
+
+  if (state.activePresetKey === key) {
+    state.activePresetKey = null;
+    refreshAll();
+    return;
+  }
+
+  state.activePresetKey = key;
+  state.selectedTargetId = matched.id;
+  refreshAll();
+}
+
+function autoFixTargetIfNeeded() {
+  const invItem = getSelectedInvItem();
+  if (!invItem) return;
+
+  applyActivePresetToTarget();
+
+  const targetItem = getSelectedTargetItem();
+  if (!targetItem || !inStock(targetItem) || targetItem.price <= invItem.price) {
+    const nextHigher = ALL_GIFTS.find(g => g.price > invItem.price && inStock(g));
+    if (nextHigher) state.selectedTargetId = nextHigher.id;
+  }
+}
+
+function openProfileView() {
+  state.inProfile = true;
+  tg.BackButton?.show();
+  window.scrollTo(0,0);
+  document.getElementById("mainScreen").style.display = "none";
+  document.getElementById("profileScreen").style.display = "block";
+  document.getElementById("topProfBtn").classList.add("active");
+  if (!state.dailySpinning && !state.dailyCd) buildDailyTape();
+  refreshAll();
+}
+
+function showMainView() {
+  state.inProfile = false;
+  tg.BackButton?.hide();
+  window.scrollTo(0,0);
+  document.getElementById("profileScreen").style.display = "none";
+  document.getElementById("mainScreen").style.display = "block";
+  document.getElementById("topProfBtn").classList.remove("active");
+  refreshAll();
+}
+
+function toggleProfileView() {
+  if (state.inProfile) showMainView();
+  else openProfileView();
+}
+
+async function copyRefLink() {
+  try {
+    await navigator.clipboard.writeText(refUrl);
+    notify("Ссылка скопирована");
+  } catch {
+    window.getSelection().selectAllChildren(document.getElementById("refLinkText"));
+    notify("Скопируй выделенную ссылку");
+  }
+}
+
+function inviteFriend() {
+  const shareLink = `https://t.me/share/url?url=${encodeURIComponent(refUrl)}&text=${encodeURIComponent("⚡ UpgraderGift — апгрейд подарков до NFT")}`;
+  if (tg.openTelegramLink) {
+    tg.openTelegramLink(shareLink);
+  } else {
+    window.open(shareLink, "_blank");
+  }
+}
+
+async function claimFriendGift() {
+  if (state.upgradingLock || state.dailySpinning) return;
+  try {
+    const res = await api("/api/friend-gift", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: tgUser.id })
+    });
+    const d = await res.json();
+    if (d.ok) {
+      await loadState();
+      notify("Друзей с первым спином: " + d.credited_friends + ". Сердце и 15 ⭐ начисляются автоматически");
+    } else {
+      notify(d.error || "Нет доступных наград за друзей");
+    }
+  } catch (e) {
+    notify("Ошибка запроса");
+  }
+}
+
+async function activatePromo() {
+  if (state.dailySpinning || state.upgradingLock) return;
+  const input = document.getElementById("promoCodeInput");
+  const code = (input.value || "").trim().toUpperCase();
+  if (!code) {
+    notify("Введи промокод");
+    return;
+  }
+  try {
+    const res = await api("/api/promo", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: tgUser.id, code })
+    });
+    const d = await res.json();
+    if (d.ok) {
+      state.stars = d.stars;
+      if (typeof d.dop_progress === "number") state.dopProgress = d.dop_progress;
+      input.value = "";
+      refreshAll();
+      notify(`Промокод активирован: +${d.reward} ⭐️`);
+    } else {
+      notify(d.error || "Ошибка промокода");
+    }
+  } catch (e) {
+    notify("Ошибка соединения");
+  }
+}
+
+function switchTab(tab) {
+  state.activeTab = tab;
+  document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+  document.getElementById(`tab-${tab}`).classList.add("active");
+  document.getElementById("subFilterBar").style.display = (tab === "target" || tab === "shop") ? "flex" : "none";
+  renderGrid();
+}
+
+function setSubFilter(flt) {
+  state.subFilter = flt;
+  document.querySelectorAll(".f-pill").forEach(p => p.classList.remove("active"));
+  document.getElementById(`flt-${flt}`).classList.add("active");
+  renderGrid();
+}
+
+function getSelectedInvItem() {
+  if (!state.inventory.length) return null;
+  if (state.selectedInvIdx < 0 || state.selectedInvIdx >= state.inventory.length) {
+    state.selectedInvIdx = 0;
+  }
+  return state.inventory[state.selectedInvIdx];
+}
+
+function getSelectedTargetItem() {
+  return ALL_GIFTS.find(g => g.id === state.selectedTargetId) || NFT_GIFTS[0];
+}
+
+function updateWithdrawBanner() {
+  const needRefs = Math.max(0, 4 - state.referrals);
+  const needDep = Math.max(0, 25 - state.depositedStars);
+  const banner = document.getElementById("withdrawReqBanner");
+  if (!banner) return;
+  if (needRefs === 0 && needDep === 0) {
+    banner.innerHTML = `<svg class="ico check" aria-hidden="true"><use href="#i-check"/></svg> <span><b>Вывод доступен:</b> рефералов ${state.referrals}, пополнено <em>${state.depositedStars}/25 <svg class="ico gold" aria-hidden="true"><use href="#i-star"/></svg></em></span>`;
+  } else {
+    banner.innerHTML = `<svg class="ico lock" aria-hidden="true"><use href="#i-lock"/></svg> <span><b>Для вывода:</b> рефералов ${state.referrals}/4, пополнено <em>${state.depositedStars}/25 <svg class="ico gold" aria-hidden="true"><use href="#i-star"/></svg></em></span>`;
+  }
+}
+
+function renderBottomArc(chancePct) {
+  const ring = document.getElementById("wheelRing");
+  if (!ring || chancePct <= 0) {
+    if (ring) ring.style.background = "#29263f";
+    return;
+  }
+  const { arcDeg } = getBottomGreenRange(chancePct);
+  const half = arcDeg / 2;
+  const startA = (180 - half + 360) % 360;
+  const endA = (180 + half) % 360;
+
+  if (startA > endA) {
+    ring.style.background = `conic-gradient(from 0deg, #aa82ff 0deg ${endA}deg, #29263f ${endA}deg ${startA}deg, #aa82ff ${startA}deg 360deg)`;
+  } else {
+    ring.style.background = `conic-gradient(from ${startA}deg, #aa82ff 0deg ${arcDeg}deg, #29263f ${arcDeg}deg 360deg)`;
+  }
+}
+
+function updateDailyButton() {
+  const dailyBtn = document.getElementById("dailySpinBtn");
+  if (state.dailyCd > 0) {
+    const hrs = Math.floor(state.dailyCd / 3600);
+    const mins = Math.floor((state.dailyCd % 3600) / 60);
+    const secs = state.dailyCd % 60;
+    dailyBtn.innerText = `До старта: ${hrs}ч ${mins}м ${secs}с`;
+    dailyBtn.disabled = true;
+  } else if (!state.dailySpinning) {
+    dailyBtn.innerText = "Крутить рулетку";
+    dailyBtn.disabled = false;
+  }
+}
+
+function updateSlotsAndWheel() {
+  const amount = document.getElementById("starsVal");
+  amount.innerText = state.stars;
+  document.getElementById("topProfBtn").classList.toggle("compact", String(state.stars).length > 5);
+  document.getElementById("profStarsBig").innerText = state.stars;
+  document.getElementById("profRefsBig").innerText = state.referrals;
+  document.getElementById("profDepBig").innerText = state.depositedStars;
+  document.getElementById("invBadge").innerText = state.inventory.length;
+  document.getElementById("profInvCount").innerText = state.inventory.length;
+  updateWithdrawBanner();
+  updateDopBarUI();
+  applyActivePresetToTarget();
+
+  updateDailyButton();
+
+  if (state.spinning || state.upgradingLock) return state._lockedChance || 0;
+
+  const invItem = getSelectedInvItem();
+  const targetItem = getSelectedTargetItem();
+  const upgBtn = document.getElementById("upgBtn");
+
+  const leftEl = document.getElementById("leftSlot");
+  if (invItem) {
+    leftEl.innerHTML = `
+      ${renderMedia(invItem, true)}
+      <div class="s-title">${invItem.name}</div>
+      <div class="s-price">${invItem.price} ⭐️</div>
+    `;
+  } else {
+    leftEl.innerHTML = `<div class="slot-empty"><svg class="ico box" aria-hidden="true"><use href="#i-box"/></svg> Инвентарь пуст</div>`;
+  }
+
+  const rightEl = document.getElementById("rightSlot");
+  rightEl.innerHTML = `
+    ${renderMedia(targetItem, true)}
+    <div class="s-title">${targetItem.name}</div>
+    <div class="s-price">${targetItem.price} ⭐️</div>
+  `;
+
+  if (!invItem) {
+    document.getElementById("chanceText").innerText = "0.00%";
+    document.getElementById("multText").innerText = "Нет предмета";
+    renderBottomArc(0);
+    upgBtn.disabled = true;
+    upgBtn.innerText = "Выбери подарок в магазине";
+    return 0;
+  }
+
+  if (!inStock(targetItem) || targetItem.price <= invItem.price) {
+    document.getElementById("chanceText").innerText = "0.00%";
+    document.getElementById("multText").innerText = "Выбери другую цель";
+    renderBottomArc(0);
+    upgBtn.disabled = true;
+    upgBtn.innerText = !inStock(targetItem) ? "Подарка нет в наличии" : "Выбери цель дороже";
+    return 0;
+  }
+
+  const displayChance = calcChanceForPair(invItem.price, targetItem.price);
+  const mult = (targetItem.price / invItem.price).toFixed(2);
+  document.getElementById("chanceText").innerText = displayChance.toFixed(2) + "%";
+  document.getElementById("multText").innerText = `Множитель x${mult}`;
+
+  renderBottomArc(displayChance);
+
+  upgBtn.disabled = false;
+  upgBtn.innerText = "Запустить апгрейд";
+  return displayChance;
+}
+
+function inStock(g) { return !g.isNft || state.availableNft.has(g.id); }
+
+function getFilteredList() {
+  if (state.subFilter === "std") return STANDARD_GIFTS;
+  if (state.subFilter === "nft") return NFT_GIFTS;
+  return ALL_GIFTS;
+}
+
+function renderGrid() {
+  const grid = document.getElementById("mainGrid");
+  const invItem = getSelectedInvItem();
+
+  if (state.activeTab === "inv") {
+    if (!state.inventory.length) {
+      grid.innerHTML = `<button class="empty" onclick="switchTab('shop')"><svg class="ico gift" aria-hidden="true"><use href="#i-gift"/></svg> Открыть магазин <svg class="ico right" aria-hidden="true"><use href="#i-right"/></svg></button>`;
+    } else {
+      grid.innerHTML = state.inventory.map((item, idx) => `
+        <div class="gift-card ${item.isNft ? 'nft-border' : ''} ${idx === state.selectedInvIdx ? 'selected' : ''}" onclick="selectInv(${idx})">
+          ${item.isNft ? '<div class="nft-tag">NFT</div>' : ''}
+          ${renderMedia(item)}
+          <div class="g-name">${item.name}</div>
+          <div class="g-price">${item.price} ⭐️</div>
+          <div class="mini-actions">
+            <button class="act-btn act-sell" onclick="event.stopPropagation(); sellGift(${idx})">Продать</button>
+          </div>
+        </div>
+      `).join("");
+    }
+  } else if (state.activeTab === "target") {
+    const list = getFilteredList();
+    grid.innerHTML = list.map(g => {
+      const tooCheap = !inStock(g) || (invItem && g.price <= invItem.price);
+      return `
+        <div class="gift-card ${!inStock(g) ? 'unavailable' : ''} ${g.isNft ? 'nft-border' : ''} ${g.id === state.selectedTargetId ? 'selected-target' : ''} ${tooCheap ? 'invalid-target' : ''}" onclick="selectTarget('${g.id}')">
+          ${g.isNft ? '<div class="nft-tag">NFT</div>' : ''}
+          ${renderMedia(g)}
+          <div class="g-name">${g.name}</div>
+          <div class="g-price">${inStock(g) ? g.price+' ⭐️' : 'Нет в наличии'}</div>
+        </div>
+      `;
+    }).join("");
+  } else if (state.activeTab === "shop") {
+    const list = getFilteredList();
+    grid.innerHTML = list.map(g => `
+      <div class="gift-card ${!inStock(g) ? 'unavailable' : ''} ${g.isNft ? 'nft-border' : ''}" onclick="buyGift('${g.id}')">
+        ${g.isNft ? '<div class="nft-tag">NFT</div>' : ''}
+        ${renderMedia(g)}
+        <div class="g-name">${g.name}</div>
+        <div class="g-price">${inStock(g) ? g.price+' ⭐️' : 'Нет в наличии'}</div>
+        <button class="buy-mini-btn" ${inStock(g) ? "" : "disabled"}>Купить</button>
+      </div>
+    `).join("");
+  }
+
+  document.getElementById("emptyLabel").innerText = state.inventory.length ? "" : "Пусто";
+  const profGrid = document.getElementById("profileInvGrid");
+  if (!state.inventory.length) {
+    profGrid.innerHTML = "";
+  } else {
+    profGrid.innerHTML = state.inventory.map((item, idx) => `
+      <div class="gift-card ${item.isNft ? 'nft-border' : ''}">
+        ${item.isNft ? '<div class="nft-tag">NFT</div>' : ''}
+        ${renderMedia(item)}
+        <div class="g-name">${item.name}</div>
+        <div class="g-price">${item.price} ⭐️</div>
+        <div class="mini-actions">
+          <button class="act-btn act-upgrade" onclick="upgradeFromProfile(${idx})">Апгрейд</button>
+          <button class="act-btn act-sell" onclick="sellGift(${idx})">Продать</button>
+          <button class="act-btn act-withdraw" onclick="withdrawGift(${idx})">Вывести</button>
+        </div>
+      </div>
+    `).join("");
+  }
+}
+
+function refreshAll() {
+  updateSlotsAndWheel();
+  renderGrid();
+}
+
+function upgradeFromProfile(idx) {
+  if (state.spinning || state.upgradingLock || state.dailySpinning) return;
+  state.selectedInvIdx = idx;
+  switchTab("inv");
+  autoFixTargetIfNeeded();
+  showMainView();
+  notify("Предмет выбран");
+}
+
+async function withdrawGift(idx) {
+  if (state.spinning || state.upgradingLock || state.dailySpinning) return;
+  const item = state.inventory[idx];
+  if (!item) return;
+
+  const needRefs = Math.max(0, 4 - state.referrals);
+  const needDep = Math.max(0, 25 - state.depositedStars);
+  if (needRefs > 0 || needDep > 0) {
+    const msgs = [];
+    if (needRefs > 0) msgs.push(`рефералов: ещё ${needRefs}`);
+    if (needDep > 0) msgs.push(`пополнить: ещё ${needDep} ⭐️`);
+    notify(`Не выполнено: ${msgs.join(", ")}`);
+    return;
+  }
+
+  state.upgradingLock = true;
+  try {
+    const res = await api("/api/withdraw", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        user_id: tgUser.id,
+        username: tgUser.username || tgUser.first_name || "Игрок",
+        instance_id: item.instance_id
+      })
+    });
+    const d = await res.json();
+    if (!d.ok) {
+      if (Array.isArray(d.inventory)) state.inventory = d.inventory;
+      notify(d.error || "Вывод недоступен");
+      return;
+    }
+    if (Array.isArray(d.inventory)) {
+      state.inventory = d.inventory;
+    }
+    if (state.selectedInvIdx >= state.inventory.length) state.selectedInvIdx = 0;
+    autoFixTargetIfNeeded();
+    refreshAll();
+    notify(`Подарок ${item.name} отправлен`);
+  } catch (e) {
+    notify("Ошибка вывода");
+  } finally {
+    state.upgradingLock = false;
+    await loadState();
+  }
+}
+
+function selectInv(idx) {
+  if (state.spinning || state.upgradingLock || state.dailySpinning) return;
+  state.selectedInvIdx = idx;
+  autoFixTargetIfNeeded();
+  refreshAll();
+}
+
+function selectTarget(id) {
+  if (state.spinning || state.upgradingLock || state.dailySpinning) return;
+  const invItem = getSelectedInvItem();
+  const target = ALL_GIFTS.find(g => g.id === id);
+  if (!target) return;
+  if (!inStock(target)) return notify("Подарка нет в наличии");
+
+  if (invItem && target.price <= invItem.price) {
+    notify("Цель должна быть дороже текущего предмета");
+    return;
+  }
+
+  state.activePresetKey = null;
+  state.selectedTargetId = id;
+  refreshAll();
+}
+
+async function buyGift(id) {
+  if (state.spinning || state.upgradingLock || state.dailySpinning) return;
+  const gift = ALL_GIFTS.find(g => g.id === id);
+  if (!gift) return;
+  if (!inStock(gift)) return notify("Подарка нет в наличии");
+  if (state.stars < gift.price) {
+    notify("Недостаточно ⭐️");
+    return;
+  }
+
+  state.upgradingLock = true;
+  try {
+    const res = await api("/api/buy", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: tgUser.id, gift_id: id })
+    });
+    const d = await res.json();
+    if (!d.ok) {
+      notify(d.error || "Ошибка покупки");
+      return;
+    }
+    state.stars = d.stars;
+    state.inventory = d.inventory || [];
+    state.selectedInvIdx = 0;
+    autoFixTargetIfNeeded();
+    notify(`Куплено: ${gift.name} (${gift.price} ⭐️)`);
+    refreshAll();
+  } catch (e) {
+    notify("Ошибка соединения");
+  } finally {
+    state.upgradingLock = false;
+    await loadState();
+  }
+}
+
+async function sellGift(idx) {
+  if (state.spinning || state.upgradingLock || state.dailySpinning) return;
+  const item = state.inventory[idx];
+  if (!item) return;
+
+  state.upgradingLock = true;
+  try {
+    const res = await api("/api/sell", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: tgUser.id, instance_id: item.instance_id })
+    });
+    const d = await res.json();
+    if (!d.ok) {
+      notify(d.error || "Ошибка продажи");
+      return;
+    }
+    state.stars = d.stars;
+    state.inventory = d.inventory || [];
+    if (state.selectedInvIdx >= state.inventory.length) state.selectedInvIdx = 0;
+    autoFixTargetIfNeeded();
+    notify(`Продано: +${d.sold_price} ⭐️`);
+    refreshAll();
+  } catch (e) {
+    notify("Ошибка соединения");
+  } finally {
+    state.upgradingLock = false;
+    await loadState();
+  }
+}
+
+async function runUpgrade() {
+  if (state.spinning || state.upgradingLock || state.dailySpinning) return;
+  const invItem = getSelectedInvItem();
+  const targetItem = getSelectedTargetItem();
+
+  if (!invItem) {
+    notify("Нет предмета в инвентаре");
+    switchTab("shop");
+    return;
+  }
+  if (!targetItem || targetItem.price <= invItem.price) {
+    notify("Выбери цель дороже");
+    switchTab("target");
+    return;
+  }
+
+  const displayChance = updateSlotsAndWheel();
+  if (displayChance <= 0) return;
+
+  state.spinning = true;
+  state.upgradingLock = true;
+  state._lockedChance = displayChance;
+  const upgBtn = document.getElementById("upgBtn");
+  upgBtn.disabled = true;
+  upgBtn.innerText = "Вращение…";
+
+
+  const key = operationId();
+  const storageKey = "round-" + tgUser.id;
+  try {
+    try { localStorage.setItem(storageKey,key); } catch {}
+    const response = await api("/api/upgrade-prepare", {
+      method:"POST",headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({instance_id:invItem.instance_id, target_id:targetItem.id})
+    },key);
+    const round = await response.json();
+    if (!round.ok) {
+      try { localStorage.removeItem(storageKey); } catch {}
+      notify(round.error);
+      return;
+    }
+    const {half} = getBottomGreenRange(round.chance);
+    const side = Math.random()<0.5 ? -1 : 1;
+    const distance = round.win ? half*(0.05+Math.random()*0.9)
+                               : half+(180-half)*(0.05+Math.random()*0.9);
+    const targetCircleAngle = 180+side*distance;
+    const desiredRotorAngle = ((targetCircleAngle - 180) % 360 + 360) % 360;
+
+    const rotor = document.getElementById("arrowRotor");
+    const startDeg = state.currentRotorDeg % 360;
+    rotor.style.transition = "none";
+    rotor.style.transform = `rotate(${startDeg}deg)`;
+    void rotor.offsetWidth;
+
+    const deltaDeg = 360 * 7 + ((desiredRotorAngle - startDeg + 360) % 360);
+    const finalRotorDeg = startDeg + deltaDeg;
+
+    rotor.style.transition = reducedMotion() ? "none" : "transform 5.2s cubic-bezier(0.08, 0.88, 0.14, 1)";
+    rotor.style.transform = `rotate(${finalRotorDeg}deg)`;
+
+    state.currentRotorDeg = finalRotorDeg % 360;
+    if (!reducedMotion()) await new Promise(resolve=>setTimeout(resolve,5300));
+    await recoverRound(key);
+  } catch(e) {
+    notify("Проверяем результат…");
+    await recoverRound(key).catch(()=>notify("Связь потеряна. Открой приложение повторно"));
+  } finally {
+    state.spinning = state.upgradingLock = false;
+    state._lockedChance = 0;
+    await loadState();
+    refreshAll();
+  }
+}
+
+async function recoverRound(key) {
+  const res = await api("/api/upgrade-finalize", {
+    method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({round_id:key})
+  });
+  const d = await res.json();
+  if (d.ok) {
+    state.inventory = d.inventory;
+    state.selectedInvIdx = 0;
+    notify(d.win ? "Выигрыш: "+d.won_gift.name+" ("+d.won_gift.price+" ⭐)" : "Предмет сгорел");
+  } else { notify(d.error); if (d.error !== "Раунд не найден") return; }
+  try { localStorage.removeItem("round-"+tgUser.id); } catch {}
+}
+
+async function resumeGame() {
+  if (state.upgradingLock || state.dailySpinning) return;
+  let key;
+  try { key = localStorage.getItem("round-"+tgUser.id); } catch {}
+  if (key) {
+    state.upgradingLock = true;
+    try { await recoverRound(key); }
+    catch { notify("Ожидаем подтверждения раунда"); }
+    finally { state.upgradingLock = false; }
+  }
+  await loadState();
+}
+window.addEventListener("online", resumeGame);
+document.addEventListener("visibilitychange",()=>{if (!document.hidden) resumeGame();});
+
+function buildDailyTape(forcedOutcome = null) {
+  const tape = document.getElementById("dailyTape");
+  tape.style.transition = "none";
+  tape.style.transform = "translateX(0)";
+  const cards = ["heart",4,1,"heart",2,"gift",5,8,3,7,6];
+  tape.innerHTML = Array.from({length:42}, (_,i)=>{
+    let card = cards[i % cards.length];
+    if (i === 34 && forcedOutcome) {
+      card = forcedOutcome.kind === "stars" ? forcedOutcome.reward :
+        (forcedOutcome.emoji === "🎁" ? "gift" : "heart");
+    }
+    const value = card === "heart" ? '<svg class="ico heart" aria-hidden="true"><use href="#i-heart"/></svg>' : card === "gift" ? '<svg class="ico gift" aria-hidden="true"><use href="#i-gift"/></svg>' : '+'+card+' <svg class="ico gold" aria-hidden="true"><use href="#i-star"/></svg>';
+    const label = card === "heart" ? "Сердечко" : card === "gift" ? "Подарок" :
+      card === 1 ? "Звезда" : card < 5 ? "Звезды" : "Звёзд";
+    return `<div class="drum-slot"><strong>${value}</strong>${label}</div>`;
+  }).join("");
+  void tape.offsetWidth;
+}
+
+async function spinDailyBonus() {
+  if (state.dailySpinning || state.upgradingLock) return;
+  if (state.dailyCd > 0) {
+    notify("Рулетка доступна раз в 24 часа");
+    return;
+  }
+
+  state.dailySpinning = true;
+  const btn = document.getElementById("dailySpinBtn");
+  btn.disabled = true;
+  btn.innerText = "Запуск…";
+
+  let d;
+  try {
+    const res = await api("/api/daily-spin", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: tgUser.id })
+    });
+    d = await res.json();
+  } catch (e) {
+    state.dailySpinning = false;
+    btn.disabled = false;
+    btn.innerText = "Крутить рулетку";
+    await loadState();
+    notify("Проверьте состояние рулетки");
+    return;
+  }
+
+  if (!d || !d.ok) {
+    state.dailySpinning = false;
+    if (d && typeof d.daily_cd === "number") state.dailyCd = d.daily_cd;
+    refreshAll();
+    notify((d && d.error) || "Рулетка пока недоступна");
+    return;
+  }
+
+  const wonKind = d.kind || "stars";
+  const wonStars = Number(d.reward || 0);
+  const wonGift = d.gift || null;
+  btn.innerText = "Вращение…";
+
+  buildDailyTape({
+    kind: wonKind,
+    reward: wonStars,
+    label: wonGift ? wonGift.name : "ПОДАРОК",
+    emoji: wonGift ? wonGift.emoji : "🎁"
+  });
+
+  requestAnimationFrame(() => {
+    const tape = document.getElementById("dailyTape");
+    const reduce = reducedMotion();
+    tape.style.transition = reduce ? "none" : "transform 4.2s cubic-bezier(0.12, 0.85, 0.18, 1)";
+    // Four slots per viewport. Move prize 34 to the pointer at index 2.
+    tape.style.transform = "translateX(-800%)";
+  });
+
+  setTimeout(() => {
+    state.dailySpinning = false;
+    state.stars = d.stars;
+    if (Array.isArray(d.inventory)) state.inventory = d.inventory;
+    state.dailyCd = d.daily_cd || 86400;
+    if (typeof d.dop_progress === "number") state.dopProgress = d.dop_progress;
+    refreshAll();
+    loadState();
+    if (wonKind === "gift" && wonGift) {
+      notify(`Рулетка: ${wonGift.name} ${wonGift.emoji}`);
+    } else {
+      notify(`Рулетка: +${wonStars} ⭐️`);
+    }
+  }, reducedMotion() ? 120 : 4400);
+}
+
+async function buyStars(amount) {
+  try {
+    const r = await api(`/api/invoice?amount=${amount}`);
+    const d = await r.json();
+    if (d.error) return notify(d.error);
+    if (d.link && tg.openInvoice) {
+      closeTopupModal();
+      tg.openInvoice(d.link, (status) => {
+        if (status === "paid") {
+          setTimeout(() => loadState(), 800);
+          notify("Платёж принят, проверяем зачисление");
+        }
+      });
+    } else {
+      notify("Открой приложение в Telegram для оплаты");
+    }
+  } catch (e) {
+    notify("Ошибка создания счёта");
+  }
+}
+
+buildDailyTape();
+resumeGame();
+</script>
+</body>
+</html>
