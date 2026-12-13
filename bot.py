@@ -25,7 +25,10 @@ BOT_TOKEN = "9046903041:AAEzqkR1iKykzHv0RP9YndcAiulX4sMzYC0"
 BOT_USERNAME = "UpgraderGiftGame_bot"
 WEBAPP_URL = "https://upgrader-gift-game.onrender.com"
 ADMIN_USERNAME = "huylop"
-DB_PATH = "upgrader.db"
+# Храним БД в директории рядом со скриптом или в DATA_DIR (например, /var/data на Render при подключении диска)
+DATA_DIR = os.getenv("DATA_DIR", os.path.dirname(os.path.abspath(__file__)))
+os.makedirs(DATA_DIR, exist_ok=True)
+DB_PATH = os.path.join(DATA_DIR, "upgrader.db")
 
 WITHDRAW_MIN_REFERRALS = 4
 WITHDRAW_MIN_DEPOSIT = 25.0
@@ -36,7 +39,6 @@ bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
 ADMIN_CHAT_ID = int(os.getenv("ADMIN_ID", "0"))
 
-# Обычные подарки Telegram: star_count -> список gift_id
 REGULAR_GIFTS_BY_STARS: dict[int, list[str]] = {}
 
 INITIAL_PROMOS = [
@@ -108,6 +110,20 @@ def pick_regular_gift_id(price: int) -> str | None:
     return random.choice(best_ids)
 
 
+async def sync_referrals_count(db: aiosqlite.Connection, user_id: int) -> int:
+    cur = await db.execute(
+        "SELECT COUNT(*) FROM users WHERE referrer_id = ? AND ref_counted = 1",
+        (user_id,),
+    )
+    row = await cur.fetchone()
+    actual_refs = int(row[0] or 0) if row else 0
+    await db.execute(
+        "UPDATE users SET referrals_count = ? WHERE user_id = ?",
+        (actual_refs, user_id),
+    )
+    return actual_refs
+
+
 async def init_db():
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
@@ -160,6 +176,11 @@ async def init_db():
             except Exception:
                 pass
 
+        cur = await db.execute("SELECT user_id FROM users")
+        all_uids = [int(r[0]) for r in await cur.fetchall()]
+        for uid in all_uids:
+            await sync_referrals_count(db, uid)
+
         for code, reward, max_uses in INITIAL_PROMOS:
             await db.execute(
                 "INSERT OR IGNORE INTO promocodes (code, reward, max_uses, used_count) VALUES (?, ?, ?, 0)",
@@ -205,27 +226,38 @@ async def get_user_data(user_id: int, username: str = "", ref_id: int | None = N
                 "referrals": 0,
                 "ref_pending_spin": bool(valid_ref),
                 "daily_cd": 0,
+                "last_daily_spin": 0,
                 "rig_mode": "normal",
             }
 
+        changed = False
         if clean_uname and clean_uname != (row[5] or ""):
             await db.execute("UPDATE users SET username = ? WHERE user_id = ?", (clean_uname, user_id))
+            changed = True
+
+        actual_refs = await sync_referrals_count(db, user_id)
+        if actual_refs != int(row[2] or 0):
+            changed = True
+
+        if changed:
             await db.commit()
 
         try:
             inv = json.loads(row[1]) if row[1] else []
         except Exception:
             inv = []
+        last_spin = int(row[3] or 0)
         now = int(time.time())
-        daily_cd = max(0, 86400 - (now - int(row[3] or 0)))
+        daily_cd = max(0, 86400 - (now - last_spin)) if last_spin > 0 else 0
         has_referrer = row[7] is not None
         ref_counted = int(row[8] or 0) == 1
         return {
             "is_new": False,
             "stars": round(float(row[0]), 2),
             "inventory": inv,
-            "referrals": int(row[2] or 0),
+            "referrals": actual_refs,
             "daily_cd": daily_cd,
+            "last_daily_spin": last_spin,
             "rig_mode": row[4] or "normal",
             "deposited_stars": round(float(row[6] or 0), 2),
             "ref_pending_spin": bool(has_referrer and not ref_counted),
@@ -775,8 +807,8 @@ APP_HTML = """<!DOCTYPE html>
   body {
     min-height: 100vh;
     background:
-      radial-gradient(circle at 50% 18%, rgba(132, 204, 22, 0.08) 0%, transparent 45%),
-      radial-gradient(circle at 50% 0%, rgba(56, 189, 248, 0.09) 0%, transparent 50%),
+      radial-gradient(circle at 50% 65%, rgba(132, 204, 22, 0.08) 0%, transparent 45%),
+      radial-gradient(circle at 50% 0%, rgba(56, 189, 248, 0.08) 0%, transparent 50%),
       linear-gradient(180deg, #0b0e14 0%, #101520 55%, #090c12 100%);
     background-attachment: fixed;
     color: #f1f5f9;
@@ -926,6 +958,7 @@ APP_HTML = """<!DOCTYPE html>
   .scale-left { left: 9px; top: 50%; transform: translateY(-50%); }
   .scale-right { right: 9px; top: 50%; transform: translateY(-50%); }
 
+  /* Кольцо шанса: центр зеленой дуги находится внизу (на 180 град от верха) */
   .wheel-ring {
     position: absolute;
     inset: 16px;
@@ -933,7 +966,7 @@ APP_HTML = """<!DOCTYPE html>
     background: #1c2029;
     -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 20px), #000 calc(100% - 19px));
     mask: radial-gradient(farthest-side, transparent calc(100% - 20px), #000 calc(100% - 19px));
-    transition: background 0.25s ease, box-shadow 0.25s ease;
+    transition: background 0.25s ease;
   }
   .wheel-backdrop-disc {
     position: absolute;
@@ -965,6 +998,7 @@ APP_HTML = """<!DOCTYPE html>
     transform: rotate(0deg);
     pointer-events: none;
   }
+  /* Стрелка внизу указывает вверх в зелёную дугу снизу */
   .bottom-pointer {
     position: absolute;
     bottom: -3px;
@@ -1655,7 +1689,7 @@ tg.expand();
 
 const tgUser = tg.initDataUnsafe?.user || { id: 999999, first_name: "Игрок", username: "" };
 const refUrl = `https://t.me/UpgraderGiftGame_bot?start=ref_${tgUser.id}`;
-const STORAGE_KEY = `upg_backup_${tgUser.id}`;
+const STORAGE_KEY = `upg_v2_${tgUser.id}`;
 
 document.getElementById("profFullName").innerText = [tgUser.first_name, tgUser.last_name].filter(Boolean).join(" ") || "Игрок";
 document.getElementById("profUsername").innerText = tgUser.username ? `@${tgUser.username}` : "Без юзернейма";
@@ -1720,12 +1754,14 @@ const PRESET_DEFS = [
   { key: "75", type: "chance", val: 75 }
 ];
 
+// Стартовое состояние: инвентарь пустой, звёзд 0
 let state = {
   stars: 0,
   depositedStars: 0,
   inventory: [],
   referrals: 0,
   dailyCd: 0,
+  lastDailySpin: 0,
   selectedInvIdx: 0,
   selectedTargetId: "cake_50",
   activePresetKey: null,
@@ -1789,7 +1825,9 @@ function saveLocalBackup() {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({
       stars: state.stars,
       depositedStars: state.depositedStars,
-      inventory: state.inventory
+      inventory: state.inventory,
+      referrals: state.referrals,
+      lastDailySpin: state.lastDailySpin
     }));
   } catch (e) {}
 }
@@ -1811,29 +1849,40 @@ async function loadState() {
     const d = await r.json();
 
     const backup = loadLocalBackup();
-    if (d.is_new && backup && (backup.stars > 0 || (backup.inventory && backup.inventory.length > 0))) {
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    if (d.is_new && backup) {
       state.stars = backup.stars || 0;
       state.depositedStars = backup.depositedStars || 0;
-      state.inventory = backup.inventory || [];
-      await saveState();
+      state.inventory = Array.isArray(backup.inventory) ? backup.inventory : [];
+      state.lastDailySpin = backup.lastDailySpin || 0;
+      state.dailyCd = state.lastDailySpin > 0 ? Math.max(0, 86400 - (nowSec - state.lastDailySpin)) : 0;
+      if (state.stars > 0 || state.depositedStars > 0 || state.inventory.length > 0 || state.lastDailySpin > 0) {
+        await saveState(false, state.depositedStars);
+      }
     } else {
       state.stars = d.stars || 0;
       state.depositedStars = d.deposited_stars || 0;
-      state.inventory = d.inventory || [];
+      state.inventory = Array.isArray(d.inventory) ? d.inventory : [];
+      state.lastDailySpin = d.last_daily_spin || (backup?.lastDailySpin || 0);
+      state.dailyCd = d.daily_cd || (state.lastDailySpin > 0 ? Math.max(0, 86400 - (nowSec - state.lastDailySpin)) : 0);
       saveLocalBackup();
     }
 
-    state.referrals = d.referrals || 0;
-    state.dailyCd = d.daily_cd || 0;
+    state.referrals = typeof d.referrals === "number" ? d.referrals : (backup?.referrals || 0);
     if (state.selectedInvIdx >= state.inventory.length) state.selectedInvIdx = 0;
     autoFixTargetIfNeeded();
     refreshAll();
   } catch (e) {
     const backup = loadLocalBackup();
+    const nowSec = Math.floor(Date.now() / 1000);
     if (backup) {
       state.stars = backup.stars || 0;
       state.depositedStars = backup.depositedStars || 0;
-      state.inventory = backup.inventory || [];
+      state.inventory = Array.isArray(backup.inventory) ? backup.inventory : [];
+      state.referrals = backup.referrals || 0;
+      state.lastDailySpin = backup.lastDailySpin || 0;
+      state.dailyCd = state.lastDailySpin > 0 ? Math.max(0, 86400 - (nowSec - state.lastDailySpin)) : 0;
     }
     refreshAll();
   }
@@ -1850,6 +1899,7 @@ async function saveState(dailyUsed = false, addedDeposit = 0) {
         stars: state.stars,
         inventory: state.inventory,
         daily_used: dailyUsed,
+        last_daily_spin: state.lastDailySpin,
         added_deposit: addedDeposit
       })
     });
@@ -1857,6 +1907,11 @@ async function saveState(dailyUsed = false, addedDeposit = 0) {
     if (typeof d.referrals === "number") state.referrals = d.referrals;
     if (typeof d.deposited_stars === "number") state.depositedStars = d.deposited_stars;
     if (typeof d.stars === "number") state.stars = d.stars;
+    if (typeof d.last_daily_spin === "number" && d.last_daily_spin > 0) {
+      state.lastDailySpin = d.last_daily_spin;
+      const nowSec = Math.floor(Date.now() / 1000);
+      state.dailyCd = Math.max(0, 86400 - (nowSec - state.lastDailySpin));
+    }
     saveLocalBackup();
     updateSlotsAndWheel();
   } catch (e) {}
@@ -2097,21 +2152,27 @@ function updateWithdrawBanner() {
   }
 }
 
+// Зелёная дуга центрирована внизу (180 deg от верха).
+// При 100% — полное кольцо.
 function renderBottomArc(chancePct) {
   const ring = document.getElementById("wheelRing");
   if (!ring || chancePct <= 0) {
     if (ring) ring.style.background = "#1c2029";
     return;
   }
-  const arcDeg = Math.min(356, Math.max(8, (chancePct / 100) * 360));
-  const half = arcDeg / 2;
-  const startA = (360 - half) % 360;
-  const endA = half;
+  const arcDeg = Math.min(360, Math.max(8, (chancePct / 100) * 360));
+  if (arcDeg >= 359.5) {
+    ring.style.background = "#84cc16";
+    return;
+  }
+  const centerBottom = 180;
+  const startDeg = (centerBottom - arcDeg / 2 + 360) % 360;
+  const endDeg = (centerBottom + arcDeg / 2) % 360;
 
-  if (startA > endA) {
-    ring.style.background = `conic-gradient(from 0deg, #a3e635 0deg ${endA}deg, #1c2029 ${endA}deg ${startA}deg, #a3e635 ${startA}deg 360deg)`;
+  if (startDeg < endDeg) {
+    ring.style.background = `conic-gradient(from 0deg, #1c2029 0deg ${startDeg}deg, #84cc16 ${startDeg}deg ${endDeg}deg, #1c2029 ${endDeg}deg 360deg)`;
   } else {
-    ring.style.background = `conic-gradient(from ${startA}deg, #a3e635 0deg ${arcDeg}deg, #1c2029 ${arcDeg}deg 360deg)`;
+    ring.style.background = `conic-gradient(from 0deg, #84cc16 0deg ${endDeg}deg, #1c2029 ${endDeg}deg ${startDeg}deg, #84cc16 ${startDeg}deg 360deg)`;
   }
 }
 
@@ -2217,7 +2278,7 @@ function renderGrid() {
     if (!state.inventory.length) {
       grid.innerHTML = `
         <div style="grid-column:span 3;text-align:center;padding:18px 8px;">
-          <div style="font-size:12px;color:#94a3b8;margin-bottom:10px;">У тебя пока нет подарков в инвентаре</div>
+          <div style="font-size:12px;color:#94a3b8;margin-bottom:10px;">Инвентарь пуст</div>
           <button class="buy-mini-btn" style="padding:10px;font-size:11px;" onclick="switchTab('shop')">ПЕРЕЙТИ В МАГАЗИН 🛒</button>
         </div>
       `;
@@ -2399,6 +2460,9 @@ function sellGift(idx) {
   saveState();
 }
 
+// Стрелка внизу: 0 deg = ровно снизу (на зелёной дуге).
+// Если выигрыш — стрелка останавливается в пределах зелёной дуги снизу (-winHalfDeg .. +winHalfDeg).
+// Если проигрыш — стрелка останавливается вне зелёной дуги снизу.
 async function runUpgrade() {
   if (state.spinning || state.upgradingLock || state.presetImpossible) return;
   const invItem = getSelectedInvItem();
@@ -2450,10 +2514,20 @@ async function runUpgrade() {
     isWin = false;
   }
 
-  const winHalfDeg = Math.min(175, Math.max(6, ((displayChance / 100) * 360) / 2));
-  const stopAngle = isWin
-    ? ((360 - winHalfDeg * 0.75 + Math.random() * (winHalfDeg * 1.5)) % 360)
-    : (winHalfDeg + 14 + Math.random() * Math.max(10, 360 - winHalfDeg * 2 - 28));
+  const arcDeg = Math.min(356, Math.max(8, (displayChance / 100) * 360));
+  const halfArc = arcDeg / 2;
+
+  let stopAngle;
+  if (isWin) {
+    const safeHalf = Math.max(3, halfArc * 0.75);
+    const offsetFromBottom = (Math.random() * 2 - 1) * safeHalf;
+    stopAngle = (offsetFromBottom + 360) % 360;
+  } else {
+    const outsideSpan = Math.max(12, 360 - arcDeg);
+    const safeSpan = Math.max(6, outsideSpan - 12);
+    const fromBottomCounterClock = halfArc + 6 + Math.random() * safeSpan;
+    stopAngle = fromBottomCounterClock % 360;
+  }
 
   const rotor = document.getElementById("arrowRotor");
   const startDeg = state.currentRotorDeg % 360;
@@ -2468,38 +2542,28 @@ async function runUpgrade() {
   rotor.style.transform = `rotate(${targetDeg}deg)`;
 
   setTimeout(() => {
-    rotor.style.transition = "transform 0.55s cubic-bezier(0.22, 1, 0.36, 1)";
-    rotor.style.transform = `rotate(${targetDeg + (isWin ? 4 : -4)}deg)`;
+    state.spinning = false;
+    state.upgradingLock = false;
+    state._lockedChance = 0;
+    state.currentRotorDeg = stopAngle;
 
-    setTimeout(() => {
-      rotor.style.transition = "transform 0.35s ease-out";
-      rotor.style.transform = "rotate(0deg)";
-      state.currentRotorDeg = 0;
+    if (serverInv) {
+      state.inventory = serverInv;
+    } else {
+      state.inventory.splice(state.selectedInvIdx, 1);
+      if (isWin) state.inventory.unshift({ ...targetItem });
+    }
+    state.selectedInvIdx = 0;
+    autoFixTargetIfNeeded();
+    saveLocalBackup();
 
-      setTimeout(() => {
-        state.spinning = false;
-        state.upgradingLock = false;
-        state._lockedChance = 0;
-
-        if (serverInv) {
-          state.inventory = serverInv;
-        } else {
-          state.inventory.splice(state.selectedInvIdx, 1);
-          if (isWin) state.inventory.unshift({ ...targetItem });
-        }
-        state.selectedInvIdx = 0;
-        autoFixTargetIfNeeded();
-        saveLocalBackup();
-
-        if (isWin) {
-          notify(`🎉 ЗАЛЕТЕЛО! Выигран ${targetItem.name} (${targetItem.price} ⭐️)!`);
-        } else {
-          notify("💥 Не повезло! Подарок сгорел");
-        }
-        refreshAll();
-      }, 360);
-    }, 560);
-  }, 5250);
+    if (isWin) {
+      notify(`🎉 ЗАЛЕТЕЛО! Попали в зелёную зону, выигран ${targetItem.name} (${targetItem.price} ⭐️)!`);
+    } else {
+      notify("💥 Мимо зелёной зоны! Подарок сгорел");
+    }
+    refreshAll();
+  }, 5300);
 }
 
 const STAR_PRIZES = [1, 2, 4, 8];
@@ -2550,7 +2614,10 @@ function spinDailyBonus() {
   const wonStars = weightedPool[Math.floor(Math.random() * weightedPool.length)];
 
   state.dailySpinning = true;
+  state.lastDailySpin = Math.floor(Date.now() / 1000);
   state.dailyCd = 86400;
+  saveLocalBackup();
+
   const btn = document.getElementById("dailySpinBtn");
   btn.disabled = true;
   btn.innerText = "🎡 КРУТИМ...";
@@ -2625,6 +2692,7 @@ async def api_set_state(request):
     inv = json.dumps(body.get("inventory", []))
     daily_used = bool(body.get("daily_used", False))
     added_deposit = max(0.0, float(body.get("added_deposit", 0) or 0))
+    client_last_spin = int(body.get("last_daily_spin", 0) or 0)
 
     await get_user_data(uid)
     async with aiosqlite.connect(DB_PATH) as db:
@@ -2639,7 +2707,7 @@ async def api_set_state(request):
             (round(stars, 2), inv, round(added_deposit, 2), uid),
         )
         if daily_used:
-            now_ts = int(time.time())
+            now_ts = client_last_spin if client_last_spin > 0 else int(time.time())
             await db.execute(
                 "UPDATE users SET last_daily_spin = ? WHERE user_id = ?",
                 (now_ts, uid),
@@ -2652,12 +2720,12 @@ async def api_set_state(request):
                 await db.execute(
                     """
                     UPDATE users
-                    SET referrals_count = referrals_count + 1,
-                        stars = ROUND(stars + ?, 2)
+                    SET stars = ROUND(stars + ?, 2)
                     WHERE user_id = ?
                     """,
                     (REF_SPIN_BONUS_STARS, ref_uid),
                 )
+                await sync_referrals_count(db, ref_uid)
         await db.commit()
 
     updated = await get_user_data(uid)
@@ -2666,6 +2734,7 @@ async def api_set_state(request):
         "stars": updated["stars"],
         "deposited_stars": updated["deposited_stars"],
         "referrals": updated["referrals"],
+        "last_daily_spin": updated["last_daily_spin"],
     })
 
 
