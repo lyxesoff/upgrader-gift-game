@@ -21,11 +21,12 @@ from aiogram.types import (
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-BOT_TOKEN = "9046903041:AAEzqkR1iKykzHv0RP9YndcAiulX4sMzYC0"
-BOT_USERNAME = "UpgraderGiftGame_bot"
-WEBAPP_URL = "https://upgrader-gift-game.onrender.com"
-ADMIN_USERNAME = "huylop"
-DB_PATH = "upgrader.db"
+# Краще задавати BOT_TOKEN та ADMIN_ID через змінні оточення на хостингу (Render / VPS)
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9046903041:AAEzqkR1iKykzHv0RP9YndcAiulX4sMzYC0")
+BOT_USERNAME = os.getenv("BOT_USERNAME", "UpgraderGiftGame_bot")
+WEBAPP_URL = os.getenv("WEBAPP_URL", "https://upgrader-gift-game.onrender.com")
+ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "huylop")
+DB_PATH = os.getenv("DB_PATH", "upgrader.db")
 
 WITHDRAW_MIN_REFERRALS = 4
 WITHDRAW_MIN_DEPOSIT = 25.0
@@ -34,9 +35,13 @@ REF_SPIN_BONUS_STARS = 15.0
 logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
-ADMIN_CHAT_ID = int(os.getenv("ADMIN_ID", "0"))
 
-# Обычные подарки Telegram: star_count -> список gift_id
+try:
+    ADMIN_CHAT_ID = int(os.getenv("ADMIN_ID", "0"))
+except ValueError:
+    ADMIN_CHAT_ID = 0
+
+# Звичайні подарунки Telegram: star_count -> список gift_id
 REGULAR_GIFTS_BY_STARS: dict[int, list[str]] = {}
 
 INITIAL_PROMOS = [
@@ -93,9 +98,12 @@ async def refresh_telegram_gifts():
             by_stars.setdefault(stars, []).append(g.id)
         REGULAR_GIFTS_BY_STARS.clear()
         REGULAR_GIFTS_BY_STARS.update(by_stars)
-        logging.info(f"Загружены обычные подарки по ценам: { {k: len(v) for k, v in REGULAR_GIFTS_BY_STARS.items()} }")
+        logging.info(
+            "Загружены обычные подарки по ценам: %s",
+            {k: len(v) for k, v in REGULAR_GIFTS_BY_STARS.items()},
+        )
     except Exception as e:
-        logging.error(f"Ошибка загрузки подарков Telegram API: {e}")
+        logging.error("Ошибка загрузки подарков Telegram API: %s", e)
 
 
 def pick_regular_gift_id(price: int) -> str | None:
@@ -104,7 +112,7 @@ def pick_regular_gift_id(price: int) -> str | None:
     candidates = [(s, ids) for s, ids in REGULAR_GIFTS_BY_STARS.items() if s <= price and ids]
     if not candidates:
         return None
-    best_stars, best_ids = max(candidates, key=lambda x: x[0])
+    _, best_ids = max(candidates, key=lambda x: x[0])
     return random.choice(best_ids)
 
 
@@ -250,7 +258,7 @@ def fmt_num(val: float) -> str:
 async def cmd_start(message: Message, command: CommandObject):
     global ADMIN_CHAT_ID
     user = message.from_user
-    if user.username and user.username.lower() == ADMIN_USERNAME.lower():
+    if user and user.username and user.username.lower() == ADMIN_USERNAME.lower():
         ADMIN_CHAT_ID = user.id
 
     ref_id = None
@@ -263,9 +271,9 @@ async def cmd_start(message: Message, command: CommandObject):
     await get_user_data(user.id, username=user.username or "", ref_id=ref_id)
 
     kb = InlineKeyboardBuilder()
-    kb.button(text="⚡ Открыть UpgraderGift App", web_app=WebAppInfo(url=WEBAPP_URL))
+    kb.button(text="❄️ Открыть UpgraderGift App", web_app=WebAppInfo(url=WEBAPP_URL))
     await message.answer(
-        "⚡ <b>UpgraderGift — Апгрейдер Подарков!</b>\n\n"
+        "❄️ <b>UpgraderGift — Зимний Апгрейдер Подарков!</b>\n\n"
         "• Покупай подарки в магазине и улучшай их\n"
         "• Активируй промокоды и крути ежедневный барабан в Профиле\n"
         "• Приглашай друзей по рефералке — реферал засчитывается после его фри-спина!",
@@ -278,12 +286,12 @@ async def cmd_start(message: Message, command: CommandObject):
 async def cmd_admin(message: Message, state: FSMContext):
     global ADMIN_CHAT_ID
     user = message.from_user
-    if not is_admin_check(user.id, user.username or ""):
+    if not user or not is_admin_check(user.id, user.username or ""):
         return
     ADMIN_CHAT_ID = user.id
     await state.clear()
     await message.answer(
-        "👑 <b>Админ-панель UpgraderGift (@huylop)</b>\n\nВыбери действие:",
+        f"👑 <b>Админ-панель UpgraderGift (@{ADMIN_USERNAME})</b>\n\nВыбери действие:",
         parse_mode="HTML",
         reply_markup=admin_main_kb(),
     )
@@ -295,7 +303,7 @@ async def cb_admin_menu(call: CallbackQuery, state: FSMContext):
         return
     await state.clear()
     await call.message.edit_text(
-        "👑 <b>Админ-панель UpgraderGift (@huylop)</b>\n\nВыбери действие:",
+        f"👑 <b>Админ-панель UpgraderGift (@{ADMIN_USERNAME})</b>\n\nВыбери действие:",
         parse_mode="HTML",
         reply_markup=admin_main_kb(),
     )
@@ -776,12 +784,39 @@ APP_HTML = """<!DOCTYPE html>
     min-height: 100vh;
     background:
       radial-gradient(circle at 50% 18%, rgba(132, 204, 22, 0.08) 0%, transparent 45%),
-      radial-gradient(circle at 50% 0%, rgba(56, 189, 248, 0.09) 0%, transparent 50%),
+      radial-gradient(circle at 50% 0%, rgba(56, 189, 248, 0.12) 0%, transparent 52%),
       linear-gradient(180deg, #0b0e14 0%, #101520 55%, #090c12 100%);
     background-attachment: fixed;
     color: #f1f5f9;
     padding: 12px 12px 32px;
     overflow-x: hidden;
+  }
+
+  .snow-layer {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 1;
+    overflow: hidden;
+  }
+  .snowflake {
+    position: absolute;
+    top: -12px;
+    border-radius: 50%;
+    background: rgba(248, 250, 252, 0.78);
+    box-shadow: 0 0 6px rgba(186, 230, 253, 0.45);
+    animation: snowFall linear infinite;
+  }
+  @keyframes snowFall {
+    0% {
+      transform: translate3d(0, -12px, 0);
+    }
+    50% {
+      transform: translate3d(14px, 50vh, 0);
+    }
+    100% {
+      transform: translate3d(-10px, 105vh, 0);
+    }
   }
 
   .app-wrap {
@@ -1480,6 +1515,7 @@ APP_HTML = """<!DOCTYPE html>
 </head>
 <body>
 
+<div class="snow-layer" id="snowLayer"></div>
 <div class="toast" id="toast"></div>
 
 <div class="modal-backdrop" id="topupModal" onclick="if(event.target===this)closeTopupModal()">
@@ -1506,7 +1542,7 @@ APP_HTML = """<!DOCTYPE html>
 
 <div class="app-wrap">
   <div class="top-bar">
-    <div class="logo" onclick="showMainView()">⚡ UPGRADER<span>GIFT</span></div>
+    <div class="logo" onclick="showMainView()">❄️ UPGRADER<span>GIFT</span></div>
     <div class="top-right">
       <button class="profile-btn" id="topProfBtn" onclick="toggleProfileView()">👤 Профиль</button>
       <div class="bal-pill">
@@ -1656,6 +1692,24 @@ tg.expand();
 const tgUser = tg.initDataUnsafe?.user || { id: 999999, first_name: "Игрок", username: "" };
 const refUrl = `https://t.me/UpgraderGiftGame_bot?start=ref_${tgUser.id}`;
 const STORAGE_KEY = `upg_backup_${tgUser.id}`;
+
+function initSnow() {
+  const layer = document.getElementById("snowLayer");
+  if (!layer) return;
+  const flakesCount = 26;
+  for (let i = 0; i < flakesCount; i++) {
+    const flake = document.createElement("div");
+    flake.className = "snowflake";
+    const size = 2 + Math.random() * 3.5;
+    flake.style.width = `${size}px`;
+    flake.style.height = `${size}px`;
+    flake.style.left = `${Math.random() * 100}%`;
+    flake.style.opacity = `${0.25 + Math.random() * 0.55}`;
+    flake.style.animationDuration = `${7 + Math.random() * 9}s`;
+    flake.style.animationDelay = `${-Math.random() * 12}s`;
+    layer.appendChild(flake);
+  }
+}
 
 document.getElementById("profFullName").innerText = [tgUser.first_name, tgUser.last_name].filter(Boolean).join(" ") || "Игрок";
 document.getElementById("profUsername").innerText = tgUser.username ? `@${tgUser.username}` : "Без юзернейма";
@@ -2599,6 +2653,7 @@ async function buyStars(amount) {
   }
 }
 
+initSnow();
 buildDailyTape();
 loadState();
 </script>
@@ -2612,7 +2667,10 @@ async def handle_index(request):
 
 
 async def api_get_state(request):
-    uid = int(request.query.get("user_id", 0))
+    try:
+        uid = int(request.query.get("user_id", 0))
+    except ValueError:
+        uid = 0
     uname = request.query.get("username", "")
     data = await get_user_data(uid, username=uname)
     return web.json_response(data)
@@ -2816,7 +2874,7 @@ async def api_withdraw(request):
             text="🎁 Ваш обычный подарок из UpgraderGift!",
         )
     except Exception as e:
-        logging.warning(f"Не удалось выдать подарок {gname} для {user_label}: {e}")
+        logging.warning("Не удалось выдать подарок %s для %s: %s", gname, user_label, e)
         if ADMIN_CHAT_ID:
             try:
                 await bot.send_message(
@@ -2853,7 +2911,10 @@ async def api_withdraw(request):
 
 
 async def api_invoice(request):
-    amount = int(request.query.get("amount", 100))
+    try:
+        amount = int(request.query.get("amount", 100))
+    except ValueError:
+        amount = 100
     if amount < 1:
         amount = 1
     link = await bot.create_invoice_link(
@@ -2887,9 +2948,12 @@ async def main():
     await init_db()
     await refresh_telegram_gifts()
     await start_web()
-    await bot.set_chat_menu_button(
-        menu_button=MenuButtonWebApp(text="⚡ Upgrader", web_app=WebAppInfo(url=WEBAPP_URL))
-    )
+    try:
+        await bot.set_chat_menu_button(
+            menu_button=MenuButtonWebApp(text="❄️ Upgrader", web_app=WebAppInfo(url=WEBAPP_URL))
+        )
+    except Exception as e:
+        logging.warning("Не удалось обновить MenuButton: %s", e)
     await bot.delete_webhook(drop_pending_updates=True)
     await dp.start_polling(bot)
 
