@@ -114,14 +114,6 @@ def find_user(db, raw):
     return db.execute("SELECT user_id,username,stars FROM users WHERE lower(username)=?", (raw.lower(),)).fetchone()
 
 
-def change_balance(db, uid, op, amount):
-    row = find_user(db, str(uid))
-    if not row:
-        return False, "Игрок не найден", 0.0
-    game.adjust(db, uid, amount if op == "add" else -min(amount, row["stars"]))
-    return True, row["username"] or str(uid), find_user(db, str(uid))["stars"]
-
-
 def save_promo(db, code, reward, limit):
     db.execute("""INSERT INTO promocodes(code,reward,max_uses,used_count) VALUES(?,?,?,0)
         ON CONFLICT(code) DO UPDATE SET reward=excluded.reward,max_uses=excluded.max_uses,used_count=0""",

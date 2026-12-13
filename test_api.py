@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, patch
 
 import mechanics as game
 import storage
+import bank
 from test_mechanics import signed
 
 
@@ -43,14 +44,15 @@ class API(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.db = str(Path(temp.name)/"db")
         game.initialize(self.db)
-        self.bot = SimpleNamespace(send_gift=AsyncMock(return_value=True),
+        self.bot = SimpleNamespace(get_my_star_balance=AsyncMock(return_value=SimpleNamespace(amount=500,nanostar_amount=0)),
+                                   send_gift=AsyncMock(return_value=True),
                                    transfer_gift=AsyncMock(return_value=True),
                                    create_invoice_link=AsyncMock(return_value="test_link"))
         import logging
         import re
         import time
-        self.env = dict(UI_DIR=Path(__file__).resolve().parent,json=json, asyncio=SimpleNamespace(to_thread=inline), game=game, logging=logging, re=re, time=time,
-                        bot=self.bot, DATABASE=self.db, storage=storage, os=SimpleNamespace(getenv=lambda name:"1"), BOT_TOKEN="test", ADMIN_CHAT_ID=0,
+        self.env = dict(bank=bank,UI_DIR=Path(__file__).resolve().parent,json=json, asyncio=SimpleNamespace(to_thread=inline), game=game, logging=logging, re=re, time=time,
+                        bot=self.bot, DATABASE=self.db, storage=storage, os=SimpleNamespace(getenv={"BANK_HOLD_STARS":"0","PAYMENTS_ENABLED":"1"}.get), BOT_TOKEN="test", ADMIN_CHAT_ID=0,
                         BUSINESS_ID="test", MAX_FEE=5, ALLOWED_NFT={"PlushPepe-1"},
                         BOT_USERNAME="test", GIFT_IDS={}, stock={},regular={"heart_15":"heart"},
                         TelegramBadRequest=Rejected, TelegramForbiddenError=Rejected,
@@ -108,7 +110,49 @@ class API(unittest.TestCase):
         self.assertEqual(result["inventory"],[item])
 
     @offline
+    async def test_bank(self):
+        item = (await self.call("buy",gift_id="heart_15"))[1]["inventory"][0]
+        args = dict(instance_id=item["instance_id"],target_id="cake_50")
+        funds = self.bot.get_my_star_balance.return_value
+        with patch.object(game.secrets,"randbelow",return_value=0) as draw:
+            for funds.amount, funds.nanostar_amount in [(500,0),(535,-1)]:
+                result = (await self.call("upgrade-prepare","upgrade-00001",**args))[1]
+                self.assertFalse(result["ok"])
+                self.assertIn("банке",result["error"])
+                draw.assert_not_called()
+            funds.nanostar_amount = 0
+            result = (await self.call("upgrade-prepare","upgrade-00001",**args))[1]
+            self.assertTrue(result["win"])
+            self.bot.get_my_star_balance.side_effect = TimeoutError()
+            self.assertTrue((await self.call("upgrade-prepare","upgrade-00001",**args))[1]["win"])
+            draw.assert_called_once()
+            self.assertFalse((await self.call("daily-spin","daily-000001"))[1]["ok"])
+
+    @offline
+    async def test_checkout_reservations(self):
+        tx = self.env["tx"]
+        for key in ["first", "first", "second"]:
+            await tx(bank.reserve_checkout, key, 1, 100)
+        self.bot.get_my_star_balance.return_value.amount = 700
+        snapshot = await bank.read_balance(self.bot, tx)
+        for charge, expected in [("one",100),("one",100),("two",0)]:
+            await tx(game.credit, 1, charge, "upg:1:100", "XTR", 100)
+            info = await tx(bank.report, snapshot, "0")
+            self.assertEqual(info["checkout"],expected * bank.UNIT)
+            self.assertEqual(info["free"],0)
+
+    @offline
+    async def test_hold(self):
+        for hold in (None, "476", "-1", "bad"):
+            self.env["os"].getenv = lambda name: hold
+            self.bot.get_my_star_balance.return_value.amount = 1000
+            self.assertFalse((await self.call("daily-spin"))[1]["ok"])
+        self.env["os"].getenv = lambda name: "475"
+        self.assertTrue((await self.call("daily-spin"))[1]["ok"])
+
+    @offline
     async def test_stock(self):
+        self.bot.get_my_star_balance.return_value.amount = 100000
         regular = SimpleNamespace(star_count=15,sticker=SimpleNamespace(emoji="🧸"),id="bear")
         self.bot.get_available_gifts = AsyncMock(return_value=SimpleNamespace(gifts=[regular]))
         nft = SimpleNamespace(type="unique",can_be_transferred=True,owned_gift_id="owned",

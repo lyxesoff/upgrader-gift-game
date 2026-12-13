@@ -17,6 +17,7 @@ COLUMNS = {
     "referral_links_used": "invited_user_id,referrer_id,created_at",
     "promocodes": "code,reward,max_uses,used_count",
     "promo_activations": "user_id,code",
+    "checkout_holds": "query_id,uid,amount,created",
     "payments": "charge,uid,amount,payload,created",
     "operations": "uid,key,kind,params,result,created",
     "withdrawals": "uid,key,item,destination,status,created",

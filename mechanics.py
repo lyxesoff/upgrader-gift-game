@@ -213,6 +213,8 @@ def initialize(path):
         db.execute("""CREATE TABLE IF NOT EXISTS operations(
             uid INTEGER, key TEXT, kind TEXT, params TEXT, result TEXT, created INTEGER,
             PRIMARY KEY(uid,key))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS checkout_holds(
+            query_id TEXT PRIMARY KEY, uid INTEGER, amount INTEGER, created INTEGER)""")
         db.execute("""CREATE TABLE IF NOT EXISTS payments(
             charge TEXT PRIMARY KEY, uid INTEGER, amount INTEGER, payload TEXT, created INTEGER)""")
         db.execute("""CREATE TABLE IF NOT EXISTS withdrawals(
@@ -296,6 +298,10 @@ def credit(db, uid, charge, payload, currency, amount):
                       (charge, uid, amount, payload, int(time.time()))).rowcount:
         return False
     db.execute("INSERT INTO users(user_id) VALUES(?) ON CONFLICT DO NOTHING", (uid,))
+    # A repeated charge must never clear another checkout's reservation.
+    db.execute("""DELETE FROM checkout_holds WHERE query_id=(
+        SELECT query_id FROM checkout_holds WHERE uid=? AND amount=?
+        ORDER BY created,query_id LIMIT 1)""", (uid, amount))
     adjust(db, uid, amount, 25)
     db.execute("UPDATE users SET deposited_stars=deposited_stars+? WHERE user_id=?", (amount,uid))
     return True

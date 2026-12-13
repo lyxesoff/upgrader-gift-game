@@ -4,6 +4,7 @@ import logging
 import os
 import time
 import storage
+import bank
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, CommandObject, Command
@@ -59,7 +60,6 @@ class AdminStates(StatesGroup):
     waiting_promo_uses = State()
 
     waiting_bal_username = State()
-    waiting_bal_amount = State()
 
 def admin_main_kb():
     kb = InlineKeyboardBuilder()
@@ -97,6 +97,22 @@ async def cmd_start(message: Message, command: CommandObject):
         parse_mode="HTML",
         reply_markup=kb.as_markup(),
     )
+
+
+@dp.message(Command("bank"))
+async def cmd_bank(message: Message):
+    if not is_admin_check(message.from_user.id) or message.chat.type != "private":
+        return
+    try:
+        snapshot = await bank.read_balance(bot, tx)
+        info = await tx(bank.report, snapshot, os.getenv("BANK_HOLD_STARS"))
+        text = bank.describe(info)
+    except game.Reject as exc:
+        text = str(exc)
+    except Exception:
+        logging.error("Bank report unavailable")
+        text = "Не удалось сверить банк с базой."
+    await message.answer(text)
 
 
 @dp.message(Command("dbstatus"))
@@ -154,25 +170,13 @@ async def cb_bal_user(call: CallbackQuery, state: FSMContext):
     kb = InlineKeyboardBuilder()
     kb.button(text="❌ Отмена", callback_data="adm:menu")
     await call.message.edit_text(
-        "💰 <b>Управление балансом игрока</b>\n\n"
+        "💰 <b>Просмотр баланса игрока</b>\n\n"
         "Напиши <code>@username</code> игрока (или его числовой ID).\n"
         "<i>Важно: игрок должен хотя бы 1 раз зайти в бота.</i>",
         parse_mode="HTML",
         reply_markup=kb.as_markup(),
     )
     await call.answer()
-
-
-def build_bal_action_kb(target_uid: int):
-    kb = InlineKeyboardBuilder()
-    for s in [15, 50, 100, 250, 500]:
-        kb.button(text=f"➕ {s} ⭐️", callback_data=f"adm:balop:{target_uid}:add:{s}")
-    for s in [15, 50, 100, 250, 500]:
-        kb.button(text=f"➖ {s} ⭐️", callback_data=f"adm:balop:{target_uid}:sub:{s}")
-    kb.button(text="✏️ Своя сумма (+ / -)", callback_data=f"adm:balcustom:{target_uid}")
-    kb.button(text="⬅️ Назад в админку", callback_data="adm:menu")
-    kb.adjust(3, 2, 3, 2, 1, 1)
-    return kb.as_markup()
 
 
 @dp.message(F.text, AdminStates.waiting_bal_username)
@@ -199,97 +203,9 @@ async def step_bal_username(message: Message, state: FSMContext):
     await message.answer(
         f"💰 Игрок: <b>@{target_uname}</b> (ID: <code>{target_uid}</code>)\n"
         f"Текущий баланс: <b>{fmt_num(cur_stars)} ⭐️</b>\n\n"
-        "Выбери действие (добавить или убрать звёзды):",
+        "Баланс доступен только для чтения.",
         parse_mode="HTML",
-        reply_markup=build_bal_action_kb(target_uid),
-    )
-
-
-async def apply_balance_delta(target_uid: int, op: str, amount: float) -> tuple[bool, str, float]:
-    if not 0 < amount <= 10**10:
-        return False, "Сумма должна быть больше нуля", 0.0
-    return await tx(storage.change_balance, target_uid, op, amount)
-
-
-@dp.callback_query(F.data.startswith("adm:balop:"))
-async def cb_bal_op(call: CallbackQuery):
-    if not is_admin_check(call.from_user.id, call.from_user.username or ""):
-        return
-    parts = call.data.split(":")
-    target_uid = int(parts[2])
-    op = parts[3]
-    amount = float(parts[4])
-
-    ok, uname, new_stars = await apply_balance_delta(target_uid, op, amount)
-    if not ok:
-        await call.answer(uname, show_alert=True)
-        return
-
-    sign = "+" if op == "add" else "-"
-    await call.message.edit_text(
-        f"✅ <b>Баланс обновлён!</b>\n\n"
-        f"👤 Игрок: <b>@{uname}</b> (ID: <code>{target_uid}</code>)\n"
-        f"📊 Изменение: <b>{sign}{fmt_num(amount)} ⭐️</b>\n"
-        f"💰 Новый баланс: <b>{fmt_num(new_stars)} ⭐️</b>",
-        parse_mode="HTML",
-        reply_markup=build_bal_action_kb(target_uid),
-    )
-    await call.answer("Готово!")
-
-
-@dp.callback_query(F.data.startswith("adm:balcustom:"))
-async def cb_bal_custom(call: CallbackQuery, state: FSMContext):
-    if not is_admin_check(call.from_user.id, call.from_user.username or ""):
-        return
-    target_uid = int(call.data.split(":")[-1])
-    await state.update_data(bal_target_uid=target_uid)
-    await state.set_state(AdminStates.waiting_bal_amount)
-
-    kb = InlineKeyboardBuilder()
-    kb.button(text="❌ Отмена", callback_data="adm:menu")
-    await call.message.edit_text(
-        f"✏️ <b>Своя сумма для игрока ID <code>{target_uid}</code></b>\n\n"
-        "Напиши число:\n"
-        "• Чтобы <b>добавить</b>: напиши просто число (например: <code>120</code>)\n"
-        "• Чтобы <b>убрать</b>: напиши с минусом (например: <code>-120</code>)",
-        parse_mode="HTML",
-        reply_markup=kb.as_markup(),
-    )
-    await call.answer()
-
-
-@dp.message(F.text, AdminStates.waiting_bal_amount)
-async def step_bal_amount(message: Message, state: FSMContext):
-    if not is_admin_check(message.from_user.id, message.from_user.username or ""):
-        return
-    raw = (message.text or "").replace(",", ".").strip()
-    try:
-        delta = float(raw)
-        if delta == 0:
-            raise ValueError
-    except ValueError:
-        await message.answer("Введи ненулевое число (например: <code>75</code> или <code>-75</code>):", parse_mode="HTML")
-        return
-
-    data = await state.get_data()
-    target_uid = int(data["bal_target_uid"])
-    await state.clear()
-
-    op = "add" if delta > 0 else "sub"
-    amount = abs(delta)
-    ok, uname, new_stars = await apply_balance_delta(target_uid, op, amount)
-    if not ok:
-        await message.answer(f"❌ {uname}", reply_markup=admin_main_kb())
-        return
-
-    sign = "+" if op == "add" else "-"
-    await message.answer(
-        f"✅ <b>Баланс обновлён!</b>\n\n"
-        f"👤 Игрок: <b>@{uname}</b> (ID: <code>{target_uid}</code>)\n"
-        f"📊 Изменение: <b>{sign}{fmt_num(amount)} ⭐️</b>\n"
-        f"💰 Новый баланс: <b>{fmt_num(new_stars)} ⭐️</b>",
-        parse_mode="HTML",
-        reply_markup=build_bal_action_kb(target_uid),
+        reply_markup=admin_main_kb(),
     )
 
 
@@ -485,11 +401,12 @@ async def resolve(message: Message, command: CommandObject):
 
 @dp.pre_checkout_query()
 async def pre_checkout(query: PreCheckoutQuery):
-    ok = os.getenv("PAYMENTS_ENABLED") == "1" and game.valid_invoice(
+    ok = os.getenv("PAYMENTS_ENABLED") == "1" and bank.configured(os.getenv("BANK_HOLD_STARS"))
+    ok = ok and game.valid_invoice(
         query.from_user.id, query.invoice_payload, query.currency, query.total_amount)
     if ok:
         try:
-            await asyncio.wait_for(tx(storage.check_account, query.from_user.id), timeout=4)
+            await asyncio.wait_for(tx(bank.reserve_checkout, query.id, query.from_user.id, query.total_amount), timeout=4)
         except Exception:
             logging.error("Checkout blocked: database unavailable")
             ok = False
@@ -624,7 +541,7 @@ async def api_handler(request):
         elif kind == "history":
             result = await tx(history,uid)
         elif kind == "invoice":
-            if os.getenv("PAYMENTS_ENABLED") != "1":
+            if os.getenv("PAYMENTS_ENABLED") != "1" or not bank.configured(os.getenv("BANK_HOLD_STARS")):
                 raise game.Reject("Пополнения временно отключены на время сверки платежей")
             raw = request.query.get("amount","")
             if not re.fullmatch("[0-9]{1,6}",raw) or not 1 <= int(raw) <= 100000:
@@ -648,7 +565,14 @@ async def api_handler(request):
             key = request.headers.get("Idempotency-Key","")
             if not re.fullmatch("[a-zA-Z0-9_-]{12,100}",key):
                 raise game.Reject("Обновите приложение")
-            result = await tx(game.operate,uid,kind,body,key,stock,regular)
+            balance = None
+            if kind in bank.PROTECTED:
+                try:
+                    balance = await bank.read_balance(bot, tx)
+                except game.Reject:
+                    pass  # Only a previously committed result can be returned without a balance.
+            result = await tx(bank.execute, uid, kind, body, key, stock, regular,
+                              balance, os.getenv("BANK_HOLD_STARS"))
             if "_send" in result:
                 result = await deliver(uid,key,result)
     except game.Reject as exc:

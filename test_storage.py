@@ -65,7 +65,7 @@ class StorageTests(unittest.TestCase):
     def test_admin_uses_common_database(self):
         self.tx(game.account,123,"Player")
         self.assertEqual(self.tx(storage.find_user,"player")[0],123)
-        self.assertEqual(self.tx(storage.change_balance,123,"add",1.25)[2],1.25)
+        self.assertEqual(self.tx(storage.check_account,123)["stars"],0)
         self.tx(storage.save_promo,"TEST",3,5)
         self.assertIn(("TEST",3,5,0),self.tx(storage.list_promos))
         self.assertEqual(self.tx(storage.stats)["users"],1)

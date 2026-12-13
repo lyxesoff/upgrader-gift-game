@@ -29,6 +29,9 @@ CREATE TABLE IF NOT EXISTS operations (
     uid bigint, key text, kind text, params text, result text, created bigint,
     rowid bigint GENERATED ALWAYS AS IDENTITY, PRIMARY KEY(uid,key)
 );
+CREATE TABLE IF NOT EXISTS checkout_holds (
+    query_id text PRIMARY KEY, uid bigint NOT NULL, amount bigint NOT NULL, created bigint NOT NULL
+);
 CREATE TABLE IF NOT EXISTS payments (
     charge text PRIMARY KEY, uid bigint NOT NULL, amount bigint NOT NULL, payload text, created bigint
 );
