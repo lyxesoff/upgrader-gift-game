@@ -25,8 +25,14 @@ BOT_USERNAME = os.getenv("BOT_USERNAME", "UpgraderGiftGame_bot")
 WEBAPP_URL = os.getenv("WEBAPP_URL", "https://upgrader-gift-game.onrender.com")
 ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "huylop")
 
-SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
-SUPABASE_KEY = os.getenv("SUPABASE_KEY", "") or os.getenv("SUPABASE_SERVICE_ROLE_KEY", "") or os.getenv("SUPABASE_ANON_KEY", "")
+SUPABASE_URL = os.getenv("SUPABASE_URL", "https://snwwvxdspzjgvdqtrnql.supabase.co").rstrip("/")
+SUPABASE_KEY = (
+    os.getenv("SUPABASE_KEY", "")
+    or os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
+    or os.getenv("SUPABASE_ANON_KEY", "")
+    or os.getenv("SUPABASE_SECRET_KEY", "")
+    or os.getenv("SUPABASE_PUBLISHABLE_KEY", "")
+)
 
 WITHDRAW_MIN_REFERRALS = 4
 WITHDRAW_MIN_DEPOSIT = 25.0
@@ -2956,7 +2962,4 @@ async def api_invoice(request):
 
 async def start_web():
     app = web.Application()
-    app.router.add_get("/", handle_index)
-    app.router.add_get("/api/state", api_get_state)
-    app.router.add_post("/api/state", api_set_state)
-    app
+    a
