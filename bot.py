@@ -21,7 +21,6 @@ from aiogram.types import (
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-# Краще задавати BOT_TOKEN та ADMIN_ID через змінні оточення на хостингу (Render / VPS)
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9046903041:AAEzqkR1iKykzHv0RP9YndcAiulX4sMzYC0")
 BOT_USERNAME = os.getenv("BOT_USERNAME", "UpgraderGiftGame_bot")
 WEBAPP_URL = os.getenv("WEBAPP_URL", "https://upgrader-gift-game.onrender.com")
@@ -32,6 +31,11 @@ WITHDRAW_MIN_REFERRALS = 4
 WITHDRAW_MIN_DEPOSIT = 25.0
 REF_SPIN_BONUS_STARS = 15.0
 
+# Настройки напоминаний неактивным игрокам (в секундах)
+INACTIVE_AFTER_SECONDS = int(os.getenv("INACTIVE_AFTER_SECONDS", str(24 * 3600)))
+REMINDER_COOLDOWN_SECONDS = int(os.getenv("REMINDER_COOLDOWN_SECONDS", str(24 * 3600)))
+REMINDER_CHECK_INTERVAL = int(os.getenv("REMINDER_CHECK_INTERVAL", str(6 * 3600)))
+
 logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
@@ -41,7 +45,6 @@ try:
 except ValueError:
     ADMIN_CHAT_ID = 0
 
-# Звичайні подарунки Telegram: star_count -> список gift_id
 REGULAR_GIFTS_BY_STARS: dict[int, list[str]] = {}
 
 INITIAL_PROMOS = [
@@ -65,6 +68,22 @@ INITIAL_PROMOS = [
     ("GOLD50", 50, 15),
     ("KING100", 100, 5),
     ("LEGEND100", 100, 5),
+]
+
+INACTIVE_REMINDER_TEMPLATES = [
+    (
+        "❄️ Привет! Давно не заходил в <b>UpgraderGift</b> — подарки сами себя не улучшат!\n\n"
+        "Пополняй баланс по промокоду <code>V1P</code> и получи <b>+5%</b> к звёздам.\n"
+        "Зелёная полоска внизу ждёт твой залёт!"
+    ),
+    (
+        "👀 Эй, давно тебя не было в <b>UpgraderGift</b>!\n\n"
+        "Залетай крутить апгрейды и фри-спин. При пополнении баланса вводи промокод <code>V1P</code> — забирай <b>+5%</b> сверху!"
+    ),
+    (
+        "🎁 Подарки заждались! Давно не заходил в игру?\n\n"
+        "Пополняй баланс с промокодом <code>V1P</code> (<b>+5%</b> бонус) и лови залёт на зелёной полоске внизу!"
+    ),
 ]
 
 
@@ -117,9 +136,10 @@ def pick_regular_gift_id(price: int) -> str | None:
 
 
 async def init_db():
+    now_ts = int(time.time())
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
                 username TEXT NOT NULL DEFAULT '',
@@ -130,7 +150,9 @@ async def init_db():
                 ref_counted INTEGER NOT NULL DEFAULT 0,
                 referrals_count INTEGER NOT NULL DEFAULT 0,
                 last_daily_spin INTEGER NOT NULL DEFAULT 0,
-                rig_mode TEXT NOT NULL DEFAULT 'normal'
+                rig_mode TEXT NOT NULL DEFAULT 'normal',
+                last_seen INTEGER NOT NULL DEFAULT {now_ts},
+                last_reminder INTEGER NOT NULL DEFAULT 0
             )
             """
         )
@@ -162,6 +184,8 @@ async def init_db():
             "ALTER TABLE users ADD COLUMN referrals_count INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE users ADD COLUMN last_daily_spin INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE users ADD COLUMN rig_mode TEXT NOT NULL DEFAULT 'normal'",
+            f"ALTER TABLE users ADD COLUMN last_seen INTEGER NOT NULL DEFAULT {now_ts}",
+            "ALTER TABLE users ADD COLUMN last_reminder INTEGER NOT NULL DEFAULT 0",
         ]:
             try:
                 await db.execute(col_sql)
@@ -176,8 +200,18 @@ async def init_db():
         await db.commit()
 
 
+async def touch_user_activity(user_id: int):
+    if user_id <= 0:
+        return
+    now_ts = int(time.time())
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET last_seen = ? WHERE user_id = ?", (now_ts, user_id))
+        await db.commit()
+
+
 async def get_user_data(user_id: int, username: str = "", ref_id: int | None = None) -> dict:
     clean_uname = username.lstrip("@").lower() if username else ""
+    now_ts = int(time.time())
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute(
             """
@@ -198,11 +232,12 @@ async def get_user_data(user_id: int, username: str = "", ref_id: int | None = N
                 """
                 INSERT INTO users (
                     user_id, username, stars, deposited_stars, inventory,
-                    referrer_id, ref_counted, referrals_count, last_daily_spin, rig_mode
+                    referrer_id, ref_counted, referrals_count, last_daily_spin,
+                    rig_mode, last_seen, last_reminder
                 )
-                VALUES (?, ?, 0, 0, '[]', ?, 0, 0, 0, 'normal')
+                VALUES (?, ?, 0, 0, '[]', ?, 0, 0, 0, 'normal', ?, 0)
                 """,
-                (user_id, clean_uname, valid_ref),
+                (user_id, clean_uname, valid_ref, now_ts),
             )
             await db.commit()
             return {
@@ -216,16 +251,20 @@ async def get_user_data(user_id: int, username: str = "", ref_id: int | None = N
                 "rig_mode": "normal",
             }
 
+        updates = ["last_seen = ?"]
+        params: list = [now_ts]
         if clean_uname and clean_uname != (row[5] or ""):
-            await db.execute("UPDATE users SET username = ? WHERE user_id = ?", (clean_uname, user_id))
-            await db.commit()
+            updates.append("username = ?")
+            params.append(clean_uname)
+        params.append(user_id)
+        await db.execute(f"UPDATE users SET {', '.join(updates)} WHERE user_id = ?", params)
+        await db.commit()
 
         try:
             inv = json.loads(row[1]) if row[1] else []
         except Exception:
             inv = []
-        now = int(time.time())
-        daily_cd = max(0, 86400 - (now - int(row[3] or 0)))
+        daily_cd = max(0, 86400 - (now_ts - int(row[3] or 0)))
         has_referrer = row[7] is not None
         ref_counted = int(row[8] or 0) == 1
         return {
@@ -238,6 +277,49 @@ async def get_user_data(user_id: int, username: str = "", ref_id: int | None = N
             "deposited_stars": round(float(row[6] or 0), 2),
             "ref_pending_spin": bool(has_referrer and not ref_counted),
         }
+
+
+async def send_inactive_reminders_once():
+    now_ts = int(time.time())
+    cutoff_seen = now_ts - INACTIVE_AFTER_SECONDS
+    cutoff_rem = now_ts - REMINDER_COOLDOWN_SECONDS
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            """
+            SELECT user_id FROM users
+            WHERE user_id > 0
+              AND last_seen <= ?
+              AND last_reminder <= ?
+            """,
+            (cutoff_seen, cutoff_rem),
+        )
+        rows = await cur.fetchall()
+
+    kb = InlineKeyboardBuilder()
+    kb.button(text="❄️ Зайти в UpgraderGift", web_app=WebAppInfo(url=WEBAPP_URL))
+    markup = kb.as_markup()
+
+    for (uid,) in rows:
+        text = random.choice(INACTIVE_REMINDER_TEMPLATES)
+        try:
+            await bot.send_message(chat_id=int(uid), text=text, parse_mode="HTML", reply_markup=markup)
+            async with aiosqlite.connect(DB_PATH) as db:
+                await db.execute("UPDATE users SET last_reminder = ? WHERE user_id = ?", (now_ts, int(uid)))
+                await db.commit()
+            await asyncio.sleep(0.15)
+        except Exception as e:
+            logging.debug("Не удалось отправить напоминание игроку %s: %s", uid, e)
+
+
+async def inactive_reminder_loop():
+    await asyncio.sleep(25)
+    while True:
+        try:
+            await send_inactive_reminders_once()
+        except Exception as e:
+            logging.warning("Ошибка в цикле напоминаний: %s", e)
+        await asyncio.sleep(REMINDER_CHECK_INTERVAL)
 
 
 def admin_main_kb():
@@ -275,8 +357,8 @@ async def cmd_start(message: Message, command: CommandObject):
     await message.answer(
         "❄️ <b>UpgraderGift — Зимний Апгрейдер Подарков!</b>\n\n"
         "• Покупай подарки в магазине и улучшай их\n"
-        "• Активируй промокоды и крути ежедневный барабан в Профиле\n"
-        "• Приглашай друзей по рефералке — реферал засчитывается после его фри-спина!",
+        "• Зелёная полоска внизу — твой залёт\n"
+        "• Пополняй баланс по промокоду <code>V1P</code> и получай <b>+5%</b>",
         parse_mode="HTML",
         reply_markup=kb.as_markup(),
     )
@@ -743,7 +825,10 @@ async def success_pay(message: Message):
     user_id = message.from_user.id
     await get_user_data(user_id, username=message.from_user.username or "")
     if payload.startswith("upg_topup_"):
-        amount = int(payload.split("_")[-1])
+        parts = payload.split("_")
+        base_amount = int(parts[2])
+        bonus_pct = int(parts[3]) if len(parts) > 3 else 0
+        credited = round(base_amount * (1.0 + bonus_pct / 100.0), 2)
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute(
                 """
@@ -752,12 +837,13 @@ async def success_pay(message: Message):
                     deposited_stars = ROUND(deposited_stars + ?, 2)
                 WHERE user_id = ?
                 """,
-                (amount, amount, user_id),
+                (credited, base_amount, user_id),
             )
             await db.commit()
         data = await get_user_data(user_id)
+        bonus_line = f" (включая +{bonus_pct}% по промокоду V1P)" if bonus_pct > 0 else ""
         await message.answer(
-            f"✅ Баланс пополнен на <b>+{amount} ⭐️</b>!\n"
+            f"✅ Баланс пополнен на <b>+{fmt_num(credited)} ⭐️</b>{bonus_line}!\n"
             f"Текущий баланс: <b>{data['stars']} ⭐️</b>\n"
             f"Всего пополнено: <b>{data['deposited_stars']} ⭐️</b>",
             parse_mode="HTML",
@@ -783,7 +869,7 @@ APP_HTML = """<!DOCTYPE html>
   body {
     min-height: 100vh;
     background:
-      radial-gradient(circle at 50% 18%, rgba(132, 204, 22, 0.08) 0%, transparent 45%),
+      radial-gradient(circle at 50% 18%, rgba(34, 197, 94, 0.08) 0%, transparent 45%),
       radial-gradient(circle at 50% 0%, rgba(56, 189, 248, 0.12) 0%, transparent 52%),
       linear-gradient(180deg, #0b0e14 0%, #101520 55%, #090c12 100%);
     background-attachment: fixed;
@@ -808,15 +894,9 @@ APP_HTML = """<!DOCTYPE html>
     animation: snowFall linear infinite;
   }
   @keyframes snowFall {
-    0% {
-      transform: translate3d(0, -12px, 0);
-    }
-    50% {
-      transform: translate3d(14px, 50vh, 0);
-    }
-    100% {
-      transform: translate3d(-10px, 105vh, 0);
-    }
+    0% { transform: translate3d(0, -12px, 0); }
+    50% { transform: translate3d(14px, 50vh, 0); }
+    100% { transform: translate3d(-10px, 105vh, 0); }
   }
 
   .app-wrap {
@@ -844,7 +924,7 @@ APP_HTML = """<!DOCTYPE html>
     cursor: pointer;
     white-space: nowrap;
   }
-  .logo span { color: #a3e635; }
+  .logo span { color: #22c55e; }
   .top-right {
     display: flex;
     align-items: center;
@@ -861,9 +941,9 @@ APP_HTML = """<!DOCTYPE html>
     cursor: pointer;
   }
   .profile-btn.active {
-    background: rgba(163, 230, 53, 0.18);
-    border-color: #a3e635;
-    color: #ecfccb;
+    background: rgba(34, 197, 94, 0.18);
+    border-color: #22c55e;
+    color: #dcfce7;
   }
   .bal-pill {
     background: rgba(11, 14, 20, 0.95);
@@ -912,7 +992,7 @@ APP_HTML = """<!DOCTYPE html>
     justify-content: center;
   }
   .slot-card.active-left { border-color: rgba(148, 163, 184, 0.35); }
-  .slot-card.active-right { border-color: rgba(163, 230, 53, 0.35); }
+  .slot-card.active-right { border-color: rgba(34, 197, 94, 0.42); }
 
   .cutout-img {
     object-fit: contain;
@@ -970,6 +1050,9 @@ APP_HTML = """<!DOCTYPE html>
     mask: radial-gradient(farthest-side, transparent calc(100% - 20px), #000 calc(100% - 19px));
     transition: background 0.25s ease, box-shadow 0.25s ease;
   }
+  .wheel-ring.has-zone {
+    box-shadow: 0 0 18px rgba(34, 197, 94, 0.35);
+  }
   .wheel-backdrop-disc {
     position: absolute;
     inset: 16px;
@@ -1009,8 +1092,8 @@ APP_HTML = """<!DOCTYPE html>
     height: 0;
     border-left: 8px solid transparent;
     border-right: 8px solid transparent;
-    border-bottom: 18px solid #fbbf24;
-    filter: drop-shadow(0 0 8px rgba(251, 191, 36, 0.85));
+    border-bottom: 18px solid #22c55e;
+    filter: drop-shadow(0 0 8px rgba(34, 197, 94, 0.9));
   }
 
   .presets-card {
@@ -1042,10 +1125,10 @@ APP_HTML = """<!DOCTYPE html>
     color: #e2e8f0;
   }
   .preset-btn.active {
-    background: rgba(163, 230, 53, 0.18);
-    border-color: #a3e635;
-    color: #ecfccb;
-    box-shadow: 0 0 12px rgba(163, 230, 53, 0.2);
+    background: rgba(34, 197, 94, 0.18);
+    border-color: #22c55e;
+    color: #dcfce7;
+    box-shadow: 0 0 12px rgba(34, 197, 94, 0.24);
   }
   .preset-btn:disabled {
     opacity: 0.32;
@@ -1068,14 +1151,14 @@ APP_HTML = """<!DOCTYPE html>
     border: none;
     border-radius: 14px;
     padding: 13px;
-    background: linear-gradient(135deg, #65a30d, #16a34a);
+    background: linear-gradient(135deg, #22c55e, #15803d);
     color: #fff;
     font-size: 13px;
     font-weight: 900;
     cursor: pointer;
     text-transform: uppercase;
     letter-spacing: 0.5px;
-    box-shadow: 0 4px 16px rgba(34, 197, 94, 0.25);
+    box-shadow: 0 4px 16px rgba(34, 197, 94, 0.28);
     margin-bottom: 12px;
     transition: 0.15s;
   }
@@ -1169,8 +1252,8 @@ APP_HTML = """<!DOCTYPE html>
     background: rgba(56, 189, 248, 0.14);
   }
   .gift-card.selected-target {
-    border-color: #a3e635;
-    background: rgba(163, 230, 53, 0.14);
+    border-color: #22c55e;
+    background: rgba(34, 197, 94, 0.14);
   }
   .gift-card.invalid-target {
     opacity: 0.42;
@@ -1186,24 +1269,9 @@ APP_HTML = """<!DOCTYPE html>
     padding: 2px 5px;
     border-radius: 5px;
   }
-  .gift-card img.cutout-img {
-    width: 50px;
-    height: 50px;
-    margin-bottom: 4px;
-  }
-  .card-emoji {
-    font-size: 36px;
-    line-height: 1.15;
-    margin-bottom: 4px;
-    filter: drop-shadow(0 6px 10px rgba(0, 0, 0, 0.55));
-  }
-  .gift-card .g-name {
-    font-size: 9px;
-    font-weight: 900;
-    text-transform: uppercase;
-    line-height: 1.15;
-    margin-bottom: 4px;
-  }
+  .gift-card img.cutout-img { width: 50px; height: 50px; margin-bottom: 4px; }
+  .card-emoji { font-size: 36px; line-height: 1.15; margin-bottom: 4px; filter: drop-shadow(0 6px 10px rgba(0, 0, 0, 0.55)); }
+  .gift-card .g-name { font-size: 9px; font-weight: 900; text-transform: uppercase; line-height: 1.15; margin-bottom: 4px; }
   .gift-card .g-price {
     font-size: 10px;
     font-weight: 900;
@@ -1246,12 +1314,7 @@ APP_HTML = """<!DOCTYPE html>
     cursor: pointer;
   }
 
-  .prof-header-card {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    margin-bottom: 12px;
-  }
+  .prof-header-card { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
   .prof-avatar {
     width: 58px;
     height: 58px;
@@ -1267,12 +1330,7 @@ APP_HTML = """<!DOCTYPE html>
     flex-shrink: 0;
   }
   .prof-avatar img { width: 100%; height: 100%; object-fit: cover; }
-  .stats-two-col {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 8px;
-    margin-bottom: 10px;
-  }
+  .stats-two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 10px; }
   .stat-tile {
     background: #141a26;
     border: 1px solid rgba(255, 255, 255, 0.08);
@@ -1296,11 +1354,7 @@ APP_HTML = """<!DOCTYPE html>
   }
   .req-banner b { color: #fff; }
 
-  .promo-row {
-    display: flex;
-    gap: 6px;
-    margin-top: 8px;
-  }
+  .promo-row { display: flex; gap: 6px; margin-top: 8px; }
   .clean-input {
     width: 100%;
     background: #0c1018;
@@ -1345,11 +1399,7 @@ APP_HTML = """<!DOCTYPE html>
     flex: 1;
     min-width: 0;
   }
-  .ref-btns {
-    display: flex;
-    gap: 5px;
-    flex-shrink: 0;
-  }
+  .ref-btns { display: flex; gap: 5px; flex-shrink: 0; }
   .copy-btn {
     background: #2563eb;
     border: none;
@@ -1403,12 +1453,7 @@ APP_HTML = """<!DOCTYPE html>
     border-bottom: 9px solid #fbbf24;
     z-index: 10;
   }
-  .daily-tape {
-    display: flex;
-    align-items: center;
-    height: 100%;
-    will-change: transform;
-  }
+  .daily-tape { display: flex; align-items: center; height: 100%; will-change: transform; }
   .drum-slot {
     width: 84px;
     height: 76px;
@@ -1422,20 +1467,12 @@ APP_HTML = """<!DOCTYPE html>
     border: 1px solid rgba(255, 255, 255, 0.1);
     background: #141a26;
   }
-  .drum-slot.star-win {
-    background: rgba(251, 191, 36, 0.12);
-    border-color: rgba(251, 191, 36, 0.42);
-  }
+  .drum-slot.star-win { background: rgba(251, 191, 36, 0.12); border-color: rgba(251, 191, 36, 0.42); }
   .drum-slot img.cutout-img { width: 44px; height: 44px; }
   .drum-slot .star-num { font-size: 17px; font-weight: 900; color: #fbbf24; }
   .drum-slot .sub-txt { font-size: 8px; font-weight: 900; color: #cbd5e1; margin-top: 2px; }
 
-  .topup-grid {
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    gap: 6px;
-    margin-top: 8px;
-  }
+  .topup-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 8px; }
   .topup-item {
     background: rgba(37, 99, 235, 0.16);
     border: 1px solid rgba(56, 189, 248, 0.3);
@@ -1459,9 +1496,7 @@ APP_HTML = """<!DOCTYPE html>
     justify-content: center;
     padding: 16px;
   }
-  .modal-backdrop.open {
-    display: flex;
-  }
+  .modal-backdrop.open { display: flex; }
   .modal-card {
     width: 100%;
     max-width: 360px;
@@ -1471,12 +1506,7 @@ APP_HTML = """<!DOCTYPE html>
     padding: 16px;
     box-shadow: 0 12px 36px rgba(0, 0, 0, 0.65);
   }
-  .modal-head {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    margin-bottom: 10px;
-  }
+  .modal-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
   .modal-close {
     background: rgba(255, 255, 255, 0.08);
     border: none;
@@ -1488,11 +1518,7 @@ APP_HTML = """<!DOCTYPE html>
     font-weight: 900;
     cursor: pointer;
   }
-  .custom-pay-row {
-    display: flex;
-    gap: 6px;
-    margin-top: 10px;
-  }
+  .custom-pay-row { display: flex; gap: 6px; margin-top: 10px; }
 
   .toast {
     position: fixed;
@@ -1500,7 +1526,7 @@ APP_HTML = """<!DOCTYPE html>
     left: 50%;
     transform: translateX(-50%);
     background: #141a26;
-    border: 1px solid #a3e635;
+    border: 1px solid #22c55e;
     color: #fff;
     padding: 9px 16px;
     border-radius: 12px;
@@ -1532,6 +1558,9 @@ APP_HTML = """<!DOCTYPE html>
       <div class="topup-item" onclick="buyStars(50)">+50 ⭐️</div>
       <div class="topup-item" onclick="buyStars(150)">+150 ⭐️</div>
       <div class="topup-item" onclick="buyStars(500)">+500 ⭐️</div>
+    </div>
+    <div style="margin-top:10px;">
+      <input type="text" class="clean-input" id="topupPromoInput" placeholder="Промокод при пополнении (например: V1P → +5%)">
     </div>
     <div class="custom-pay-row">
       <input type="number" min="1" max="100000" class="clean-input" id="customTopupInput" placeholder="Своё число (например: 30)">
@@ -1570,7 +1599,7 @@ APP_HTML = """<!DOCTYPE html>
         <div class="bottom-pointer"></div>
       </div>
       <div class="wheel-inner">
-        <div style="font-size:26px;font-weight:900;color:#a3e635;" id="chanceText">0.00%</div>
+        <div style="font-size:26px;font-weight:900;color:#22c55e;" id="chanceText">0.00%</div>
         <div style="font-size:10px;color:#94a3b8;font-weight:800;margin-top:2px;" id="multText">ВЫБЕРИ ПРЕДМЕТ</div>
       </div>
     </div>
@@ -1585,7 +1614,7 @@ APP_HTML = """<!DOCTYPE html>
         <button class="preset-btn" id="preset-50" onclick="selectPreset('chance', 50)">50%</button>
         <button class="preset-btn" id="preset-75" onclick="selectPreset('chance', 75)">75%</button>
       </div>
-      <div class="preset-hint" id="presetHint">Нажми x2–x8 или % — цель подберётся сама</div>
+      <div class="preset-hint" id="presetHint">Зелёная полоска внизу = залёт · Нажми x2–x8 или %</div>
     </div>
 
     <button class="btn-upgrade" id="upgBtn" onclick="runUpgrade()" disabled>⚡ ВЫБЕРИ ПРЕДМЕТ И ЦЕЛЬ</button>
@@ -1962,7 +1991,7 @@ function applyActivePresetToTarget() {
   if (!state.activePresetKey) {
     if (hintEl) {
       hintEl.className = "preset-hint";
-      hintEl.innerText = "Нажми x2–x8 или % — цель подберётся сама";
+      hintEl.innerText = "Зелёная полоска внизу = залёт · Нажми x2–x8 или %";
     }
     return;
   }
@@ -2151,21 +2180,26 @@ function updateWithdrawBanner() {
   }
 }
 
+// Зелёная полоска внизу = зона залёта (0° — самый низ кольца, где стоит стрелка)
 function renderBottomArc(chancePct) {
   const ring = document.getElementById("wheelRing");
   if (!ring || chancePct <= 0) {
-    if (ring) ring.style.background = "#1c2029";
+    if (ring) {
+      ring.style.background = "#1c2029";
+      ring.classList.remove("has-zone");
+    }
     return;
   }
-  const arcDeg = Math.min(356, Math.max(8, (chancePct / 100) * 360));
+  ring.classList.add("has-zone");
+  const arcDeg = Math.min(356, Math.max(10, (chancePct / 100) * 360));
   const half = arcDeg / 2;
   const startA = (360 - half) % 360;
   const endA = half;
 
   if (startA > endA) {
-    ring.style.background = `conic-gradient(from 0deg, #a3e635 0deg ${endA}deg, #1c2029 ${endA}deg ${startA}deg, #a3e635 ${startA}deg 360deg)`;
+    ring.style.background = `conic-gradient(from 0deg, #22c55e 0deg ${endA}deg, #16201c ${endA}deg ${startA}deg, #22c55e ${startA}deg 360deg)`;
   } else {
-    ring.style.background = `conic-gradient(from ${startA}deg, #a3e635 0deg ${arcDeg}deg, #1c2029 ${arcDeg}deg 360deg)`;
+    ring.style.background = `conic-gradient(from ${startA}deg, #22c55e 0deg ${arcDeg}deg, #16201c ${arcDeg}deg 360deg)`;
   }
 }
 
@@ -2248,7 +2282,7 @@ function updateSlotsAndWheel() {
   const displayChance = calcChanceForPair(invItem.price, targetItem.price);
   const mult = (targetItem.price / invItem.price).toFixed(2);
   document.getElementById("chanceText").innerText = displayChance.toFixed(2) + "%";
-  document.getElementById("multText").innerText = displayChance >= 45 ? `средний шанс · x${mult}` : `шанс · x${mult}`;
+  document.getElementById("multText").innerText = `зелёная зона = залёт · x${mult}`;
 
   renderBottomArc(displayChance);
 
@@ -2453,6 +2487,7 @@ function sellGift(idx) {
   saveState();
 }
 
+// Стрелка внизу (0°). Если isWin — стрелка останавливается в зелёной полоске внизу.
 async function runUpgrade() {
   if (state.spinning || state.upgradingLock || state.presetImpossible) return;
   const invItem = getSelectedInvItem();
@@ -2506,7 +2541,7 @@ async function runUpgrade() {
 
   const winHalfDeg = Math.min(175, Math.max(6, ((displayChance / 100) * 360) / 2));
   const stopAngle = isWin
-    ? ((360 - winHalfDeg * 0.75 + Math.random() * (winHalfDeg * 1.5)) % 360)
+    ? ((360 - winHalfDeg * 0.7 + Math.random() * (winHalfDeg * 1.4)) % 360)
     : (winHalfDeg + 14 + Math.random() * Math.max(10, 360 - winHalfDeg * 2 - 28));
 
   const rotor = document.getElementById("arrowRotor");
@@ -2546,9 +2581,9 @@ async function runUpgrade() {
         saveLocalBackup();
 
         if (isWin) {
-          notify(`🎉 ЗАЛЕТЕЛО! Выигран ${targetItem.name} (${targetItem.price} ⭐️)!`);
+          notify(`🎉 ЗАЛЁТ! Выигран ${targetItem.name} (${targetItem.price} ⭐️)!`);
         } else {
-          notify("💥 Не повезло! Подарок сгорел");
+          notify("💥 Мимо зелёной полоски! Подарок сгорел");
         }
         refreshAll();
       }, 360);
@@ -2632,17 +2667,20 @@ function spinDailyBonus() {
 
 async function buyStars(amount) {
   try {
-    const r = await fetch(`/api/invoice?amount=${amount}`);
+    const promoEl = document.getElementById("topupPromoInput");
+    const promo = encodeURIComponent((promoEl ? promoEl.value : "").trim().toUpperCase());
+    const r = await fetch(`/api/invoice?amount=${amount}&promo=${promo}`);
     const d = await r.json();
+    const credited = typeof d.credited === "number" ? d.credited : amount;
     if (d.link && tg.openInvoice) {
       closeTopupModal();
       tg.openInvoice(d.link, (status) => {
         if (status === "paid") {
-          state.stars += amount;
-          state.depositedStars += amount;
+          state.stars = Math.round((state.stars + credited) * 100) / 100;
+          state.depositedStars = Math.round((state.depositedStars + amount) * 100) / 100;
           refreshAll();
           saveState(false, amount);
-          notify(`✅ Баланс пополнен на +${amount} ⭐️!`);
+          notify(`✅ Баланс пополнен на +${credited} ⭐️!`);
         }
       });
     } else {
@@ -2683,6 +2721,7 @@ async def api_set_state(request):
     inv = json.dumps(body.get("inventory", []))
     daily_used = bool(body.get("daily_used", False))
     added_deposit = max(0.0, float(body.get("added_deposit", 0) or 0))
+    now_ts = int(time.time())
 
     await get_user_data(uid)
     async with aiosqlite.connect(DB_PATH) as db:
@@ -2691,13 +2730,13 @@ async def api_set_state(request):
             UPDATE users
             SET stars = ?,
                 inventory = ?,
-                deposited_stars = ROUND(deposited_stars + ?, 2)
+                deposited_stars = ROUND(deposited_stars + ?, 2),
+                last_seen = ?
             WHERE user_id = ?
             """,
-            (round(stars, 2), inv, round(added_deposit, 2), uid),
+            (round(stars, 2), inv, round(added_deposit, 2), now_ts, uid),
         )
         if daily_used:
-            now_ts = int(time.time())
             await db.execute(
                 "UPDATE users SET last_daily_spin = ? WHERE user_id = ?",
                 (now_ts, uid),
@@ -2773,7 +2812,7 @@ async def api_upgrade(request):
         inv.insert(0, target_item)
 
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE users SET inventory = ? WHERE user_id = ?", (json.dumps(inv), uid))
+        await db.execute("UPDATE users SET inventory = ?, last_seen = ? WHERE user_id = ?", (json.dumps(inv), int(time.time()), uid))
         await db.commit()
 
     return web.json_response({"ok": True, "win": is_win, "inventory": inv})
@@ -2803,7 +2842,7 @@ async def api_promo(request):
 
         await db.execute("INSERT INTO promo_activations (user_id, code) VALUES (?, ?)", (uid, code))
         await db.execute("UPDATE promocodes SET used_count = used_count + 1 WHERE code = ?", (code,))
-        await db.execute("UPDATE users SET stars = ROUND(stars + ?, 2) WHERE user_id = ?", (reward, uid))
+        await db.execute("UPDATE users SET stars = ROUND(stars + ?, 2), last_seen = ? WHERE user_id = ?", (reward, int(time.time()), uid))
         await db.commit()
 
         cur3 = await db.execute("SELECT stars FROM users WHERE user_id = ?", (uid,))
@@ -2917,15 +2956,23 @@ async def api_invoice(request):
         amount = 100
     if amount < 1:
         amount = 1
+    promo = str(request.query.get("promo", "")).strip().upper()
+    bonus_pct = 5 if promo == "V1P" else 0
+    credited = round(amount * (1.0 + bonus_pct / 100.0), 2)
+
+    desc = f"Зачисление {fmt_num(credited)} звезд на баланс UpgraderGift"
+    if bonus_pct > 0:
+        desc += " (+5% по промокоду V1P)"
+
     link = await bot.create_invoice_link(
-        title=f"Пополнение UpgraderGift: {amount} ⭐️",
-        description=f"Зачисление {amount} звезд на баланс UpgraderGift",
-        payload=f"upg_topup_{amount}",
+        title=f"Пополнение UpgraderGift: {fmt_num(credited)} ⭐️",
+        description=desc,
+        payload=f"upg_topup_{amount}_{bonus_pct}",
         provider_token="",
         currency="XTR",
         prices=[LabeledPrice(label="Stars", amount=amount)],
     )
-    return web.json_response({"link": link})
+    return web.json_response({"link": link, "credited": credited, "bonus_pct": bonus_pct})
 
 
 async def start_web():
@@ -2948,6 +2995,7 @@ async def main():
     await init_db()
     await refresh_telegram_gifts()
     await start_web()
+    asyncio.create_task(inactive_reminder_loop())
     try:
         await bot.set_chat_menu_button(
             menu_button=MenuButtonWebApp(text="❄️ Upgrader", web_app=WebAppInfo(url=WEBAPP_URL))
