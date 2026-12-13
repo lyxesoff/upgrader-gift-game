@@ -118,6 +118,21 @@ NFT_GIFTS = [
 
 GIFTS_BY_ID = {g["id"]: g for g in (STANDARD_GIFTS + NFT_GIFTS)}
 
+NO_NFT_PRIZE_POOL = [
+    dict(g) for g in STANDARD_GIFTS
+    if g["id"] in ("ring_100", "diamond_100", "trophy_100", "champagne_50")
+] or [dict(g) for g in STANDARD_GIFTS if not g["isNft"]]
+
+
+def resolve_upgrade_payout_item(target_item: dict) -> dict:
+    if not target_item.get("isNft"):
+        return dict(target_item)
+    target_price = float(target_item.get("price", 100))
+    fitting = [g for g in NO_NFT_PRIZE_POOL if float(g["price"]) <= target_price]
+    pool = fitting if fitting else NO_NFT_PRIZE_POOL
+    return dict(random.choice(pool))
+
+
 INITIAL_PROMOS = [
     ("SNOW15", 15, 50),
     ("WINTER15", 15, 50),
@@ -1586,6 +1601,19 @@ APP_HTML = """<!DOCTYPE html>
     cursor: pointer;
     flex-shrink: 0;
   }
+  .friend-gift-btn {
+    width: 100%;
+    margin-top: 6px;
+    background: #1e293b;
+    border: 1px solid #38bdf8;
+    border-radius: 5px;
+    padding: 8px 10px;
+    color: #e0f2fe;
+    font-size: 10px;
+    font-weight: 900;
+    text-transform: uppercase;
+    cursor: pointer;
+  }
 
   .daily-drum-wrap {
     position: relative;
@@ -1642,6 +1670,7 @@ APP_HTML = """<!DOCTYPE html>
   }
   .drum-slot img.cutout-img { width: 42px; height: 42px; }
   .drum-slot .star-num { font-size: 16px; font-weight: 900; color: #f59e0b; }
+  .drum-slot .drum-emoji { font-size: 24px; line-height: 1.1; }
   .drum-slot .sub-txt { font-size: 8px; font-weight: 900; color: #94a3b8; margin-top: 2px; }
 
   .topup-grid {
@@ -1874,6 +1903,7 @@ APP_HTML = """<!DOCTYPE html>
           <button class="invite-btn" onclick="inviteFriend()">ПРИГЛАСИТЬ</button>
         </div>
       </div>
+      <button class="friend-gift-btn" onclick="claimFriendGift()">🎁 ПОЛУЧИТЬ ЗА ДРУГА ПОДАРОК</button>
 
       <div style="font-size:10px;font-weight:900;text-transform:uppercase;color:#94a3b8;margin-top:10px;">Пополнено: <span id="profDepBig">0</span> / 25 ⭐️</div>
       <div class="topup-grid">
@@ -1890,7 +1920,7 @@ APP_HTML = """<!DOCTYPE html>
         <span style="font-size:9px;font-weight:900;color:#f59e0b;">24 ЧАСА</span>
       </div>
       <div style="font-size:11px;color:#64748b;margin-top:3px;">
-        Награда от <b>1 ⭐️</b> до <b>8 ⭐️</b> раз в сутки (шанс выше на меньшие суммы).
+        Испытай удачу раз в сутки — может выпасть ценный бонус.
       </div>
 
       <div class="daily-drum-wrap">
@@ -2153,8 +2183,6 @@ function getBottomGreenRange(chancePct) {
   };
 }
 
-// Стрелка .bottom-pointer находится внизу контейнера (180°).
-// При повороте .arrow-rotor на angleDeg по часовой стрелке стрелка указывает на точку кольца (180 + angleDeg) mod 360.
 function getPointerCircleAngle(rotorDeg) {
   return ((180 + rotorDeg) % 360 + 360) % 360;
 }
@@ -2162,7 +2190,6 @@ function getPointerCircleAngle(rotorDeg) {
 function isAngleInBottomGreenZone(circleAngleDeg, chancePct) {
   const { arcDeg, half } = getBottomGreenRange(chancePct);
   if (arcDeg <= 0) return false;
-  // Угловое расстояние от нижней точки (180°) по кратчайшей дуге
   let diff = Math.abs(((circleAngleDeg - 180 + 540) % 360) - 180);
   return diff <= half;
 }
@@ -2302,6 +2329,27 @@ function inviteFriend() {
   }
 }
 
+async function claimFriendGift() {
+  if (state.upgradingLock || state.dailySpinning) return;
+  try {
+    const res = await fetch("/api/friend-gift", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: tgUser.id })
+    });
+    const d = await res.json();
+    if (d.ok) {
+      if (Array.isArray(d.inventory)) state.inventory = d.inventory;
+      refreshAll();
+      notify(`Получен подарок за друга: ${d.gift_name || "СЕРДЕЧКО"}`);
+    } else {
+      notify(d.error || "Нет доступных наград за друзей");
+    }
+  } catch (e) {
+    notify("Ошибка запроса");
+  }
+}
+
 async function activatePromo() {
   const input = document.getElementById("promoCodeInput");
   const code = (input.value || "").trim().toUpperCase();
@@ -2372,7 +2420,6 @@ function updateWithdrawBanner() {
   }
 }
 
-// Зелёная зона всегда строго внизу кольца (вокруг 180°)
 function renderBottomArc(chancePct) {
   const ring = document.getElementById("wheelRing");
   if (!ring || chancePct <= 0) {
@@ -2410,7 +2457,7 @@ function updateSlotsAndWheel() {
     dailyBtn.innerText = `КУЛДАУН ${hrs}Ч ${mins}М ${secs}С`;
     dailyBtn.disabled = true;
   } else if (!state.dailySpinning) {
-    dailyBtn.innerText = "КРУТИТЬ РУЛЕТКУ (1–8 ⭐️)";
+    dailyBtn.innerText = "КРУТИТЬ РУЛЕТКУ";
     dailyBtn.disabled = false;
   }
 
@@ -2717,7 +2764,6 @@ async function runUpgrade() {
   upgBtn.disabled = true;
   upgBtn.innerText = "ВРАЩЕНИЕ...";
 
-  // Спрашиваем у сервера режим подкрута (если есть), но итог решается по реальному попаданию стрелки в зелёную зону
   let rigMode = "normal";
   try {
     const preRes = await fetch("/api/upgrade-prepare", {
@@ -2735,27 +2781,22 @@ async function runUpgrade() {
     }
   } catch (e) {}
 
-  // Выбираем конечный угол стрелки на круге (в градусах поворота .arrow-rotor)
   const { half } = getBottomGreenRange(displayChance);
   let targetCircleAngle;
 
   if (rigMode === "win_always" || rigMode === "win_once") {
-    // Гарантированно в нижней зелёной зоне (вокруг 180°)
     const offset = (Math.random() * 2 - 1) * Math.max(1, half * 0.75);
     targetCircleAngle = (180 + offset + 360) % 360;
   } else if (rigMode === "lose_always") {
-    // Гарантированно вне зелёной зоны
     const minOut = half + 8;
     const maxOut = 180;
     const span = Math.max(5, maxOut - minOut);
     const sign = Math.random() < 0.5 ? -1 : 1;
     targetCircleAngle = (180 + sign * (minOut + Math.random() * span) + 360) % 360;
   } else {
-    // Честный случайный угол на всём круге 0..360°
     targetCircleAngle = Math.random() * 360;
   }
 
-  // Переводим угол точки на круге (180 + rotorDeg) в угол поворота ротора
   const desiredRotorAngle = ((targetCircleAngle - 180) % 360 + 360) % 360;
 
   const rotor = document.getElementById("arrowRotor");
@@ -2770,12 +2811,12 @@ async function runUpgrade() {
   rotor.style.transition = "transform 5.2s cubic-bezier(0.08, 0.88, 0.14, 1)";
   rotor.style.transform = `rotate(${finalRotorDeg}deg)`;
 
-  // Строгая проверка: попал ли указатель именно в нижнюю зелёную зону
   const landedCircleAngle = getPointerCircleAngle(finalRotorDeg);
   const hitGreenZone = isAngleInBottomGreenZone(landedCircleAngle, displayChance);
 
   setTimeout(async () => {
     let serverInv = null;
+    let wonGiftObj = null;
     try {
       const finRes = await fetch("/api/upgrade-finalize", {
         method: "POST",
@@ -2790,6 +2831,7 @@ async function runUpgrade() {
       const finData = await finRes.json();
       if (finData.ok && Array.isArray(finData.inventory)) {
         serverInv = finData.inventory;
+        wonGiftObj = finData.won_gift || null;
       }
     } catch (e) {}
 
@@ -2802,13 +2844,21 @@ async function runUpgrade() {
       state.inventory = serverInv;
     } else {
       state.inventory.splice(state.selectedInvIdx, 1);
-      if (hitGreenZone) state.inventory.unshift({ ...targetItem });
+      if (hitGreenZone) {
+        const fallbackPool = STANDARD_GIFTS.filter(g => !g.isNft && ["ring_100", "diamond_100", "trophy_100", "champagne_50"].includes(g.id));
+        const safeWin = targetItem.isNft
+          ? (fallbackPool[Math.floor(Math.random() * fallbackPool.length)] || targetItem)
+          : targetItem;
+        wonGiftObj = safeWin;
+        state.inventory.unshift({ ...safeWin });
+      }
     }
     state.selectedInvIdx = 0;
     autoFixTargetIfNeeded();
 
     if (hitGreenZone) {
-      notify(`ПОПАЛ В ЗЕЛЁНУЮ ЗОНУ! Выигрыш: ${targetItem.name} (${targetItem.price} ⭐️)`);
+      const shownWin = wonGiftObj || targetItem;
+      notify(`ПОПАЛ В ЗЕЛЁНУЮ ЗОНУ! Выигрыш: ${shownWin.name} (${shownWin.price} ⭐️)`);
     } else {
       notify("МИМО ЗЕЛЁНОЙ ЗОНЫ: предмет сгорел");
     }
@@ -2817,27 +2867,40 @@ async function runUpgrade() {
 }
 
 const STAR_PRIZES = [1, 2, 3, 4, 5, 6, 7, 8];
+const DAILY_GIFT_PRIZES = [
+  { kind: "gift", gift_id: "box_25", label: "ПОДАРОК", emoji: "🎁" },
+  { kind: "gift", gift_id: "heart_15", label: "СЕРДЕЧКО", emoji: "❤️" }
+];
 
-function buildDailyTape(forcedStar = null) {
+function buildDailyTape(forcedOutcome = null) {
   const tape = document.getElementById("dailyTape");
   tape.style.transition = "none";
   tape.style.transform = "translateX(0px)";
 
   let html = "";
   for (let i = 0; i < 42; i++) {
-    if (i === 34 && forcedStar !== null) {
+    if (i === 34 && forcedOutcome) {
+      if (forcedOutcome.kind === "gift") {
+        html += `
+          <div class="drum-slot star-win">
+            <div class="drum-emoji">${forcedOutcome.emoji || "🎁"}</div>
+            <div class="sub-txt">${forcedOutcome.label || "ПОДАРОК"}</div>
+          </div>
+        `;
+      } else {
+        html += `
+          <div class="drum-slot star-win">
+            <div class="star-num">+${forcedOutcome.reward || 1} ⭐️</div>
+            <div class="sub-txt">ВЫИГРЫШ</div>
+          </div>
+        `;
+      }
+    } else if (i % 3 === 0) {
+      const gp = DAILY_GIFT_PRIZES[Math.floor(Math.random() * DAILY_GIFT_PRIZES.length)];
       html += `
         <div class="drum-slot star-win">
-          <div class="star-num">+${forcedStar} ⭐️</div>
-          <div class="sub-txt">ВЫИГРЫШ</div>
-        </div>
-      `;
-    } else if (i % 2 === 0) {
-      const g = NFT_GIFTS[Math.floor(Math.random() * NFT_GIFTS.length)];
-      html += `
-        <div class="drum-slot">
-          ${renderMedia(g, false)}
-          <div class="sub-txt">${g.name}</div>
+          <div class="drum-emoji">${gp.emoji}</div>
+          <div class="sub-txt">${gp.label}</div>
         </div>
       `;
     } else {
@@ -2877,7 +2940,7 @@ async function spinDailyBonus() {
   } catch (e) {
     state.dailySpinning = false;
     btn.disabled = false;
-    btn.innerText = "КРУТИТЬ РУЛЕТКУ (1–8 ⭐️)";
+    btn.innerText = "КРУТИТЬ РУЛЕТКУ";
     notify("Ошибка соединения");
     return;
   }
@@ -2890,10 +2953,17 @@ async function spinDailyBonus() {
     return;
   }
 
-  const wonStars = Number(d.reward || 1);
+  const wonKind = d.kind || "stars";
+  const wonStars = Number(d.reward || 0);
+  const wonGift = d.gift || null;
   btn.innerText = "ВРАЩЕНИЕ...";
 
-  buildDailyTape(wonStars);
+  buildDailyTape({
+    kind: wonKind,
+    reward: wonStars,
+    label: wonGift ? wonGift.name : "ПОДАРОК",
+    emoji: wonGift ? wonGift.emoji : "🎁"
+  });
 
   const slotWidth = 92;
   const drumWrap = document.querySelector(".daily-drum-wrap");
@@ -2909,10 +2979,15 @@ async function spinDailyBonus() {
   setTimeout(() => {
     state.dailySpinning = false;
     state.stars = d.stars;
+    if (Array.isArray(d.inventory)) state.inventory = d.inventory;
     state.dailyCd = d.daily_cd || 86400;
     if (typeof d.dop_progress === "number") state.dopProgress = d.dop_progress;
     refreshAll();
-    notify(`Рулетка: +${wonStars} ⭐️`);
+    if (wonKind === "gift" && wonGift) {
+      notify(`Рулетка: ${wonGift.name} ${wonGift.emoji}`);
+    } else {
+      notify(`Рулетка: +${wonStars} ⭐️`);
+    }
   }, 4400);
 }
 
@@ -3031,9 +3106,25 @@ async def api_daily_spin(request):
             "daily_cd": data["daily_cd"],
         })
 
-    rewards = [1, 2, 3, 4, 5, 6, 7, 8]
-    weights = [35.0, 26.0, 15.0, 10.0, 6.0, 4.0, 2.5, 1.5]
-    won_stars = random.choices(rewards, weights=weights, k=1)[0]
+    roll = random.random()
+    won_kind = "stars"
+    won_stars = 0.0
+    won_gift = None
+
+    if roll < 0.16:
+        won_kind = "gift"
+        won_gift = dict(GIFTS_BY_ID["box_25"])
+    elif roll < 0.34:
+        won_kind = "gift"
+        won_gift = dict(GIFTS_BY_ID["heart_15"])
+    else:
+        rewards = [1, 2, 3, 4, 5, 6, 7, 8]
+        weights = [35.0, 26.0, 15.0, 10.0, 6.0, 4.0, 2.5, 1.5]
+        won_stars = float(random.choices(rewards, weights=weights, k=1)[0])
+
+    inv = list(data["inventory"])
+    if won_gift is not None:
+        inv.insert(0, won_gift)
 
     now_ts = int(time.time())
     async with aiosqlite.connect(DB_PATH) as db:
@@ -3041,25 +3132,34 @@ async def api_daily_spin(request):
             """
             UPDATE users
             SET stars = ROUND(stars + ?, 2),
+                inventory = ?,
                 last_daily_spin = ?,
                 dop_progress = MIN(100, dop_progress + 15)
             WHERE user_id = ?
             """,
-            (won_stars, now_ts, uid),
+            (won_stars, json.dumps(inv), now_ts, uid),
         )
         cur = await db.execute("SELECT referrer_id, ref_counted FROM users WHERE user_id = ?", (uid,))
         ref_row = await cur.fetchone()
         if ref_row and ref_row[0] is not None and int(ref_row[1] or 0) == 0:
             ref_uid = int(ref_row[0])
             await db.execute("UPDATE users SET ref_counted = 1 WHERE user_id = ?", (uid,))
+            ref_cur = await db.execute("SELECT inventory FROM users WHERE user_id = ?", (ref_uid,))
+            ref_u_row = await ref_cur.fetchone()
+            try:
+                ref_inv = json.loads(ref_u_row[0]) if ref_u_row and ref_u_row[0] else []
+            except Exception:
+                ref_inv = []
+            ref_inv.insert(0, dict(GIFTS_BY_ID["heart_15"]))
             await db.execute(
                 """
                 UPDATE users
                 SET stars = ROUND(stars + ?, 2),
+                    inventory = ?,
                     dop_progress = MIN(100, dop_progress + 10)
                 WHERE user_id = ?
                 """,
-                (REF_SPIN_BONUS_STARS, ref_uid),
+                (REF_SPIN_BONUS_STARS, json.dumps(ref_inv), ref_uid),
             )
         await db.commit()
 
@@ -3067,10 +3167,72 @@ async def api_daily_spin(request):
     updated = await get_user_data(uid)
     return web.json_response({
         "ok": True,
+        "kind": won_kind,
         "reward": won_stars,
+        "gift": won_gift,
         "stars": updated["stars"],
+        "inventory": updated["inventory"],
         "daily_cd": updated["daily_cd"],
         "dop_progress": updated["dop_progress"],
+    })
+
+
+async def api_friend_gift(request):
+    body = await request.json()
+    uid = int(body.get("user_id", 0))
+    if uid <= 0:
+        return web.json_response({"ok": False, "error": "Некорректный пользователь"})
+
+    data = await get_user_data(uid)
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            """
+            SELECT COUNT(*)
+            FROM users u
+            WHERE u.referrer_id = ?
+              AND u.ref_counted = 1
+              AND u.user_id NOT IN (
+                  SELECT invited_user_id FROM referral_links_used
+                  WHERE referrer_id = ? AND invited_user_id = -1
+              )
+            """,
+            (uid, uid),
+        )
+        # Проверяем сколько раз друг крутил рулетку и сколько раз пригласившему уже выдан подарок
+        cur_spun = await db.execute(
+            "SELECT COUNT(*) FROM users WHERE referrer_id = ? AND ref_counted = 1",
+            (uid,),
+        )
+        spun_cnt = int((await cur_spun.fetchone())[0] or 0)
+
+        inv = list(data["inventory"])
+        already_hearts = sum(1 for it in inv if it.get("id") == "heart_15")
+
+        if spun_cnt <= 0:
+            return web.json_response({
+                "ok": False,
+                "error": "Друг ещё не перешёл по ссылке и не открыл ежедневный кейс",
+            })
+
+        if already_hearts >= spun_cnt:
+            return web.json_response({
+                "ok": False,
+                "error": "Подарок за приглашённого друга уже получен",
+            })
+
+        heart_gift = dict(GIFTS_BY_ID["heart_15"])
+        inv.insert(0, heart_gift)
+        await db.execute(
+            "UPDATE users SET inventory = ? WHERE user_id = ?",
+            (json.dumps(inv), uid),
+        )
+        await db.commit()
+
+    asyncio.create_task(sync_db_to_github())
+    return web.json_response({
+        "ok": True,
+        "gift_name": heart_gift["name"],
+        "inventory": inv,
     })
 
 
@@ -3151,17 +3313,18 @@ async def api_upgrade_finalize(request):
     if target_price <= inv_price:
         return web.json_response({"ok": False, "error": "Цель должна быть дороже", "inventory": inv})
 
-    # Выигрыш начисляется только при реальном попадании стрелки в зелёную зону
     inv.pop(inv_idx)
+    won_gift = None
     if hit_green:
-        inv.insert(0, dict(target_item))
+        won_gift = resolve_upgrade_payout_item(target_item)
+        inv.insert(0, won_gift)
 
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("UPDATE users SET inventory = ? WHERE user_id = ?", (json.dumps(inv), uid))
         await db.commit()
 
     asyncio.create_task(sync_db_to_github())
-    return web.json_response({"ok": True, "win": hit_green, "inventory": inv})
+    return web.json_response({"ok": True, "win": hit_green, "won_gift": won_gift, "inventory": inv})
 
 
 async def api_promo(request):
@@ -3331,6 +3494,7 @@ async def start_web():
     app.router.add_post("/api/buy", api_buy)
     app.router.add_post("/api/sell", api_sell)
     app.router.add_post("/api/daily-spin", api_daily_spin)
+    app.router.add_post("/api/friend-gift", api_friend_gift)
     app.router.add_post("/api/dop-claim", api_dop_claim)
     app.router.add_post("/api/upgrade-prepare", api_upgrade_prepare)
     app.router.add_post("/api/upgrade-finalize", api_upgrade_finalize)
