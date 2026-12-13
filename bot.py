@@ -88,9 +88,17 @@ class AdminStates(StatesGroup):
     waiting_promo_uses = State()
 
     waiting_bal_username = State()
+    funding = State()
 
 def admin_main_kb(owner):
     kb = InlineKeyboardBuilder()
+    if MODE != "legacy":
+        kb.button(text="Пополнить банк", callback_data="fund:start")
+        kb.button(text="Баланс банка", callback_data="fund:report")
+        kb.button(text="История пополнений", callback_data="fund:history")
+        if MODE == "pilot" and not owner:
+            kb.adjust(1)
+            return kb.as_markup()
     if owner:
         kb.button(text="🎟 Сделать промокод", callback_data="adm:new_promo")
     kb.button(text="💰 Балансы игроков", callback_data="adm:bal_user")
@@ -169,8 +177,12 @@ async def list_roles(message: Message):
 
 @dp.message(Command("bank"))
 async def cmd_bank(message: Message):
-    if not await permitted(message, "admin"):
+    if not await bank_access(message):
         return
+    await show_bank(message)
+
+
+async def show_bank(message):
     try:
         snapshot = await bank.read_balance(bot, tx)
         info = await tx(bank.report, snapshot, bank_hold())
@@ -212,7 +224,7 @@ async def dbstatus(message: Message, command: CommandObject):
 @dp.message(Command("admin"))
 async def cmd_admin(message: Message, state: FSMContext):
     user = message.from_user
-    if not await permitted(message, "admin"):
+    if not await bank_access(message):
         return
     await state.clear()
     await message.answer(
@@ -224,7 +236,7 @@ async def cmd_admin(message: Message, state: FSMContext):
 
 @dp.callback_query(F.data == "adm:menu")
 async def cb_admin_menu(call: CallbackQuery, state: FSMContext):
-    if not await permitted(call, "admin"):
+    if not await bank_access(call):
         return
     await state.clear()
     await call.message.edit_text(
@@ -445,6 +457,100 @@ async def cb_list_promos(call: CallbackQuery):
     await call.message.edit_text("\n".join(lines), parse_mode="HTML", reply_markup=kb.as_markup())
     await call.answer()
 
+
+
+def bank_staff(db, uid):
+    role = roles.role(db, uid)
+    if role != "admin" and not (role == "owner" and is_admin_check(uid)):
+        raise game.Reject("Нет доступа")
+    return role
+
+
+def fund_bank(db, uid, amount, key):
+    bank_staff(db, uid)
+    if MODE == "legacy" or type(amount) is not int or not 1 <= amount <= 10**10:
+        raise game.Reject("Недопустимая сумма или режим")
+    if db.execute("SELECT 1 FROM operations WHERE uid=? AND key=?", (uid,key)).fetchone():
+        raise game.Reject("Перевод уже учтён")
+    game.adjust(db, uid, -amount)
+    left = db.execute("SELECT stars FROM users WHERE user_id=?", (uid,)).fetchone()[0]
+    db.execute("INSERT INTO operations(uid,key,kind,params,result,created) VALUES(?,?,?,?,?,?)",
+               (uid,key,"bank-fund","{}",json.dumps(dict(amount=amount,stars=left)),int(time.time())))
+    return left
+
+
+def fund_history(db, uid):
+    bank_staff(db, uid)
+    lines = ["Последние переводы в банк · UTC"]
+    for row in db.execute("SELECT uid,result,created FROM operations WHERE kind='bank-fund' ORDER BY rowid DESC LIMIT 15"):
+        stamp = time.strftime("%d.%m.%Y %H:%M", time.gmtime(row["created"]))
+        lines.append(f"{stamp} · ID {row['uid']} · +{json.loads(row['result'])['amount']} ⭐")
+    return "\n".join(lines) if len(lines)>1 else "Переводов пока нет"
+
+
+async def bank_access(event):
+    msg = event.message if isinstance(event, CallbackQuery) else event
+    if not msg or msg.chat.type != "private":
+        return False
+    try:
+        await tx(bank_staff, event.from_user.id)
+        return True
+    except game.Reject:
+        return False
+
+
+@dp.callback_query(F.data.startswith("fund:"))
+async def bank_action(call: CallbackQuery, state: FSMContext):
+    if not await bank_access(call):
+        return await call.answer("Нет доступа")
+    await call.answer()
+    uid = call.from_user.id
+    msg = call.message
+    action = call.data[5:]
+    if action == "report":
+        return await show_bank(msg)
+    if action == "history":
+        return await msg.answer(await tx(fund_history, uid))
+    if action == "start":
+        await state.clear()
+        row = await tx(storage.check_account, uid)
+        if not row or row["stars"] < 1:
+            return await msg.answer("На твоём игровом балансе меньше 1 ⭐")
+        await state.set_state(AdminStates.funding)
+        kb = InlineKeyboardBuilder()
+        kb.button(text="Отмена", callback_data="adm:menu")
+        return await msg.answer(f"У тебя {fmt_num(row['stars'])} ⭐. Введи целую сумму для перевода в банк.", reply_markup=kb.as_markup())
+    data = await state.get_data()
+    if not action or data.get("transfer") != action or time.time() > data.get("expires",0):
+        return await msg.answer("Подтверждение неактивно. Открой /admin")
+    await state.clear()
+    try:
+        left = await tx(fund_bank, uid, data["amount"], "fund."+action)
+        text = f"В банк переведено {data['amount']} ⭐. Твой остаток {fmt_num(left)} ⭐. Проверить банк /bank"
+    except game.Reject as exc:
+        text = str(exc)
+    except Exception:
+        text = "Статус неизвестен. Проверь историю в /admin перед повтором."
+    await msg.edit_text(text)
+
+
+@dp.message(AdminStates.funding, F.text)
+async def fund_amount(message: Message, state: FSMContext):
+    if not await bank_access(message):
+        return await state.clear()
+    raw = message.text.strip()
+    if not re.fullmatch("[1-9][0-9]{0,10}",raw) or int(raw)>10**10:
+        return await message.answer("Введи целое число больше нуля или /admin для отмены")
+    amount = int(raw)
+    row = await tx(storage.check_account, message.from_user.id)
+    if not row or row["stars"] < amount:
+        return await message.answer("Недостаточно звёзд. Введи меньшую сумму или /admin")
+    token = game.secrets.token_hex(12)
+    await state.set_data(dict(transfer=token, amount=amount, expires=time.time()+180))
+    kb = InlineKeyboardBuilder()
+    kb.button(text=f"Перевести {amount} ⭐", callback_data="fund:"+token)
+    kb.button(text="Отмена", callback_data="adm:menu")
+    await message.answer(f"Списать {amount} ⭐ с твоего игрового баланса в призовой банк? Останется {fmt_num(row['stars']-amount)} ⭐. Перевод необратим. Подтверждение действует 3 минуты.",reply_markup=kb.as_markup())
 
 
 @dp.message(Command("pending"))
