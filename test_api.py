@@ -1,0 +1,181 @@
+"""Offline API tests. Replace Telegram transport and aiohttp response wrappers only."""
+import ast
+import json
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import mechanics as game
+from test_mechanics import signed
+
+
+class Rejected(Exception):
+    pass
+
+
+def offline(test):
+    """Run immediate mocked awaits without opening event-loop sockets."""
+    def run(self):
+        task = test(self)
+        try:
+            task.send(None)
+        except StopIteration:
+            return
+        finally:
+            task.close()
+        self.fail("A real asynchronous dependency was not mocked")
+    return run
+
+
+async def inline(fn,*args):
+    return fn(*args)
+
+
+class API(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.db = str(Path(temp.name)/"db")
+        game.initialize(self.db)
+        self.bot = SimpleNamespace(send_gift=AsyncMock(return_value=True),
+                                   transfer_gift=AsyncMock(return_value=True),
+                                   create_invoice_link=AsyncMock(return_value="test_link"))
+        import logging
+        import re
+        import time
+        self.env = dict(json=json, asyncio=SimpleNamespace(to_thread=inline), game=game, logging=logging, re=re, time=time,
+                        bot=self.bot, DB_PATH=self.db, BOT_TOKEN="test", ADMIN_CHAT_ID=0,
+                        BUSINESS_ID="test", MAX_FEE=5, ALLOWED_NFT={"PlushPepe-1"},
+                        BOT_USERNAME="test", GIFT_IDS={}, stock={},regular={"heart_15":"heart"},
+                        TelegramBadRequest=Rejected, TelegramForbiddenError=Rejected,
+                        TelegramRetryAfter=Rejected, LabeledPrice=SimpleNamespace,
+                        web=SimpleNamespace(json_response=lambda value,status=200,**kw:(status,value),
+                                            Response=SimpleNamespace))
+        tree = ast.parse(Path(__file__).with_name("bot.py").read_text(encoding="utf8"))
+        names = {"api_handler","match_regular","refresh_gifts","settle","deliver","snapshot","tx",
+                 "history","handle_index","is_admin_check"}
+        tree.body = [n for n in tree.body if getattr(n,"name","") in names or
+                     (isinstance(n,ast.Assign) and getattr(n.targets[0],"id","")=="APP_HTML")]
+        exec(compile(tree,"bot.py","exec"),self.env)
+        game.transaction(self.db,game.credit,1,"charge","upg:1:500","XTR",500)
+        game.transaction(self.db,lambda db:db.execute("UPDATE users SET referrals_count=4"))
+
+    async def call(self,kind,key="request-00001",auth=None,**kwargs):
+        request = SimpleNamespace(headers={"X-Telegram-Init-Data":signed() if auth is None else auth,
+                                  "Idempotency-Key":key},path="/api/"+kind,
+                                  query=kwargs,json=AsyncMock(return_value=kwargs))
+        return await self.env["api_handler"](request)
+
+    @offline
+    async def test_api(self):
+        self.assertEqual((await self.call("state",auth=""))[0],401)
+        self.assertFalse((await self.call("buy",user_id=2,gift_id="heart_15"))[1]["ok"])
+        self.assertEqual((await self.call("invoice",amount="25"))[1]["link"],"test_link")
+        self.assertEqual(self.bot.create_invoice_link.await_args.kwargs["payload"],"upg:1:25")
+        self.assertFalse((await self.call("invoice",amount="-1"))[1]["ok"])
+        item = (await self.call("buy",gift_id="heart_15"))[1]["inventory"][0]
+        for _ in range(2):
+            status,result = await self.call("withdraw","withdraw-0001",instance_id=item["instance_id"])
+            self.assertTrue(result["sent"])
+            self.assertEqual(status,200)
+        self.bot.send_gift.assert_awaited_once()
+        self.assertEqual((await self.call("history"))[1]["withdrawals"][0]["status"],"sent")
+
+    @offline
+    async def test_ambiguous_withdrawal(self):
+        self.bot.send_gift.side_effect = TimeoutError()
+        item = (await self.call("buy",gift_id="heart_15"))[1]["inventory"][0]
+        with self.assertLogs(level="ERROR"):
+            for _ in range(2):
+                result = (await self.call("withdraw","withdraw-0001",instance_id=item["instance_id"]))[1]
+                self.assertTrue(result["pending"])
+                self.assertEqual(result["inventory"],[])
+        self.bot.send_gift.assert_awaited_once()
+
+    @offline
+    async def test_rejection(self):
+        self.bot.send_gift.side_effect = Rejected()
+        item = (await self.call("buy",gift_id="heart_15"))[1]["inventory"][0]
+        with self.assertLogs(level="WARNING"):
+            result = (await self.call("withdraw","withdraw-0001",instance_id=item["instance_id"]))[1]
+        self.assertFalse(result["sent"])
+        self.assertEqual(result["inventory"],[item])
+
+    @offline
+    async def test_stock(self):
+        regular = SimpleNamespace(star_count=15,sticker=SimpleNamespace(emoji="🧸"),id="bear")
+        self.bot.get_available_gifts = AsyncMock(return_value=SimpleNamespace(gifts=[regular]))
+        nft = SimpleNamespace(type="unique",can_be_transferred=True,owned_gift_id="owned",
+                              next_transfer_date=None,gift=SimpleNamespace(name="PlushPepe-1"),transfer_star_count=5)
+        self.bot.get_business_account_gifts = AsyncMock(return_value=SimpleNamespace(gifts=[nft],next_offset=None))
+        await self.env["refresh_gifts"]()
+        self.assertEqual(self.env["regular"],{"bear_15":"bear"})
+        self.assertEqual((await self.call("state"))[1]["available_nft"],["plushpepe"])
+        item = (await self.call("buy",gift_id="heart_15"))[1]["inventory"][0]
+        with patch.object(game.secrets,"randbelow",return_value=0):
+            result = (await self.call("upgrade-prepare","upgrade-00001",instance_id=item["instance_id"],
+                                      target_id="plushpepe"))[1]
+        self.assertTrue(result["win"])
+        self.assertEqual((await self.call("state"))[1]["available_nft"],[])
+        await self.call("withdraw","withdraw-0001",instance_id=result["won_gift"]["instance_id"])
+        self.bot.transfer_gift.assert_awaited_once_with(business_connection_id="test",
+            owned_gift_id="owned",new_owner_chat_id=1,star_count=5)
+
+    @unittest.skipUnless(shutil.which("node"),"Node is not installed")
+    @offline
+    async def test_client(self):
+        html = (await self.env["handle_index"](None)).text
+        js = html.split("<script>")[-1].split("</script>")[0]
+        prices = sorted({g["price"] for g in game.GIFTS_BY_ID.values()})
+        pairs = [[a,b,game.chance_bp(a,b)] for a in prices for b in prices if a<b]
+        harness = """
+const assert = require('node:assert/strict');
+const nodes = {};
+const document = {addEventListener(){},querySelectorAll(){return []},
+  getElementById(id){return nodes[id]??={style:{},classList:{toggle(){},add(){},remove(){}}}}};
+const window = {addEventListener(){},Telegram:{WebApp:{ready(){},expand(){},initData:'signed',initDataUnsafe:{user:{id:1}}}}};
+const setInterval = ()=>{};
+const setTimeout = (f,ms)=>{if (ms===5300) queueMicrotask(f)};
+const localStorage = {getItem(){},setItem(){},removeItem(){}};
+let inv = [], roundId, requests = [];
+async function fetch(url,opts){
+  requests.push(url);
+  assert.equal(opts.headers["X-Telegram-Init-Data"],"signed");
+  let response = {ok:true,inventory:inv,stars:100};
+  if(url==="/api/upgrade-prepare"){
+    roundId = opts.headers["Idempotency-Key"];
+    assert.equal(JSON.parse(opts.body).instance_id,"a");
+    inv = [{...STANDARD_GIFTS[4],instance_id:"b"}];
+    response = {ok:true,win:true,chance:25.5};
+  }
+  if(url==="/api/upgrade-finalize"){
+    assert.equal(JSON.parse(opts.body).round_id,roundId);
+    response = {ok:true,win:true,won_gift:inv[0],inventory:inv};
+  }
+  return {ok:true,json:async()=>response};
+}
+"""
+        check = """
+setImmediate(async()=>{
+  for(const [a,b,bp] of pairs) assert.equal(Math.round(calcChanceForPair(a,b)*100),bp);
+  assert.equal(ALL_GIFTS.length,53);
+  assert.ok(Math.abs(getBottomGreenRange(1.2).arcDeg-4.32)<0.001);
+  inv = [{...STANDARD_GIFTS[0],instance_id:"a"}];
+  await loadState();
+  await runUpgrade();
+  assert.ok(requests.includes("/api/upgrade-finalize"));
+  assert.equal(state.inventory[0].instance_id,"b");
+  assert.equal(state.upgradingLock,false);
+});
+"""
+        result = subprocess.run(["node","-"],input=harness+js+"\nconst pairs="+json.dumps(pairs)+";"+check,
+                                capture_output=True,encoding="utf8",timeout=10)
+        self.assertEqual(result.returncode,0,result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
