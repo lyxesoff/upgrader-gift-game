@@ -23,8 +23,9 @@ from aiogram.types import (
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-# Обязательно задай BOT_TOKEN в переменных окружения Render!
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9046903041:AAEzqkR1iKykzHv0RP9YndcAiulX4sMzYC0").strip()
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 if not BOT_TOKEN:
     raise RuntimeError("Не задан BOT_TOKEN в переменных окружения!")
 
@@ -44,7 +45,6 @@ REF_JOIN_BONUS_STARS = 0.0
 REF_SPIN_BONUS_STARS = 15.0
 EXTRA_CASE_REWARD_STARS = 10.0
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
 ADMIN_CHAT_ID = int(os.getenv("ADMIN_ID", "0"))
@@ -57,7 +57,6 @@ def gift_img(slug: str) -> str:
     return f"https://fragments.tools/gifts/{slug}/thumb.webp"
 
 
-# Единый каталог подарков (источник истины на сервере и фронтенде)
 STANDARD_GIFTS = [
     {"id": "heart_15", "name": "СЕРДЕЧКО", "price": 15, "isNft": False, "emoji": "❤️", "img": ""},
     {"id": "bear_15", "name": "МИШКА", "price": 15, "isNft": False, "emoji": "🧸", "img": ""},
@@ -161,7 +160,6 @@ def is_admin_check(user_id: int, username: str = "") -> bool:
 
 
 def calc_upgrade_chance(inv_price: float, target_price: float) -> float:
-    """Единая формула шанса апгрейда (от 1.2% до 80.0%)."""
     if inv_price <= 0 or target_price <= inv_price:
         return 0.0
     chance = (inv_price / target_price) * 85.0
@@ -173,7 +171,6 @@ def calc_upgrade_chance(inv_price: float, target_price: float) -> float:
 
 
 async def restore_db_from_github():
-    """Подтягивает бэкап БД с GitHub при старте сервера (спасает данные на Render)."""
     if not GITHUB_TOKEN or not GITHUB_REPO:
         return
     try:
@@ -871,12 +868,10 @@ async def step_rig_username(message: Message, state: FSMContext):
     await state.clear()
 
     kb = InlineKeyboardBuilder()
-    kb.button(text="🔥 100% (1 раз) — Следующий залетает", callback_data=f"adm:setrig:{target_uid}:win100_once")
-    kb.button(text="🔥 100% (постоянно) — Всё залетает", callback_data=f"adm:setrig:{target_uid}:win100")
-    kb.button(text="📈 +35% к шансу", callback_data=f"adm:setrig:{target_uid}:boost35")
-    kb.button(text="📈 +15% к шансу", callback_data=f"adm:setrig:{target_uid}:boost15")
+    kb.button(text="🔥 Попадать в зелёную зону (1 раз)", callback_data=f"adm:setrig:{target_uid}:win_once")
+    kb.button(text="🔥 Попадать в зелёную зону (всегда)", callback_data=f"adm:setrig:{target_uid}:win_always")
     kb.button(text="⚖️ Обычный шанс (сброс)", callback_data=f"adm:setrig:{target_uid}:normal")
-    kb.button(text="💀 0% — Ничего не залетает", callback_data=f"adm:setrig:{target_uid}:lose0")
+    kb.button(text="💀 Всегда мимо зелёной зоны", callback_data=f"adm:setrig:{target_uid}:lose_always")
     kb.button(text="⬅️ Назад в админку", callback_data="adm:menu")
     kb.adjust(1)
 
@@ -898,12 +893,10 @@ async def cb_set_rig(call: CallbackQuery):
     mode = parts[3]
 
     mode_names = {
-        "win100_once": "🔥 100% на 1 следующий апгрейд",
-        "win100": "🔥 100% — Всё залетает",
-        "boost35": "📈 +35% к шансу",
-        "boost15": "📈 +15% к шансу",
+        "win_once": "🔥 В зелёную зону на 1 апгрейд",
+        "win_always": "🔥 Всегда в зелёную зону",
         "normal": "⚖️ Обычный шанс",
-        "lose0": "💀 0% — Ничего не залетает",
+        "lose_always": "💀 Всегда мимо зелёной зоны",
     }
 
     async with aiosqlite.connect(DB_PATH) as db:
@@ -1779,7 +1772,7 @@ APP_HTML = """<!DOCTYPE html>
 
     <div class="wheel-stage">
       <div class="outer-ticks"></div>
-      <div class="scale-label scale-bot">100%</div>
+      <div class="scale-label scale-bot">0%</div>
       <div class="scale-label scale-left">50%</div>
       <div class="scale-label scale-right">50%</div>
       <div class="wheel-backdrop-disc"></div>
@@ -2029,7 +2022,6 @@ let state = {
   currentRotorDeg: 0
 };
 
-// Таймер обратного отсчёта кулдауна рулетки в реальном времени
 setInterval(() => {
   if (state.dailyCd > 0 && !state.dailySpinning) {
     state.dailyCd = Math.max(0, state.dailyCd - 1);
@@ -2148,6 +2140,31 @@ function calcChanceForPair(invPrice, targetPrice) {
   if (c > 80) c = 80;
   if (c < 1.2) c = 1.2;
   return Math.round(c * 100) / 100;
+}
+
+function getBottomGreenRange(chancePct) {
+  const arcDeg = chancePct > 0 ? Math.min(356, Math.max(8, (chancePct / 100) * 360)) : 0;
+  const half = arcDeg / 2;
+  return {
+    arcDeg,
+    half,
+    startDeg: 180 - half,
+    endDeg: 180 + half
+  };
+}
+
+// Стрелка .bottom-pointer находится внизу контейнера (180°).
+// При повороте .arrow-rotor на angleDeg по часовой стрелке стрелка указывает на точку кольца (180 + angleDeg) mod 360.
+function getPointerCircleAngle(rotorDeg) {
+  return ((180 + rotorDeg) % 360 + 360) % 360;
+}
+
+function isAngleInBottomGreenZone(circleAngleDeg, chancePct) {
+  const { arcDeg, half } = getBottomGreenRange(chancePct);
+  if (arcDeg <= 0) return false;
+  // Угловое расстояние от нижней точки (180°) по кратчайшей дуге
+  let diff = Math.abs(((circleAngleDeg - 180 + 540) % 360) - 180);
+  return diff <= half;
 }
 
 function findGiftForPreset(invPrice, preset) {
@@ -2355,13 +2372,14 @@ function updateWithdrawBanner() {
   }
 }
 
+// Зелёная зона всегда строго внизу кольца (вокруг 180°)
 function renderBottomArc(chancePct) {
   const ring = document.getElementById("wheelRing");
   if (!ring || chancePct <= 0) {
     if (ring) ring.style.background = "#141923";
     return;
   }
-  const arcDeg = Math.min(356, Math.max(8, (chancePct / 100) * 360));
+  const { arcDeg } = getBottomGreenRange(chancePct);
   const half = arcDeg / 2;
   const startA = (180 - half + 360) % 360;
   const endA = (180 + half) % 360;
@@ -2699,11 +2717,10 @@ async function runUpgrade() {
   upgBtn.disabled = true;
   upgBtn.innerText = "ВРАЩЕНИЕ...";
 
-  let isWin = false;
-  let serverInv = null;
-  let actualChance = displayChance;
+  // Спрашиваем у сервера режим подкрута (если есть), но итог решается по реальному попаданию стрелки в зелёную зону
+  let rigMode = "normal";
   try {
-    const res = await fetch("/api/upgrade", {
+    const preRes = await fetch("/api/upgrade-prepare", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -2712,31 +2729,34 @@ async function runUpgrade() {
         target_id: targetItem.id
       })
     });
-    const d = await res.json();
-    if (!d.ok) {
-      state.spinning = false;
-      state.upgradingLock = false;
-      state._lockedChance = 0;
-      notify(d.error || "Ошибка апгрейда");
-      refreshAll();
-      return;
+    const preData = await preRes.json();
+    if (preData.ok && preData.rig_mode) {
+      rigMode = preData.rig_mode;
     }
-    isWin = !!d.win;
-    if (typeof d.chance === "number") actualChance = d.chance;
-    if (Array.isArray(d.inventory)) serverInv = d.inventory;
-  } catch (e) {
-    state.spinning = false;
-    state.upgradingLock = false;
-    state._lockedChance = 0;
-    notify("Ошибка соединения");
-    refreshAll();
-    return;
+  } catch (e) {}
+
+  // Выбираем конечный угол стрелки на круге (в градусах поворота .arrow-rotor)
+  const { half } = getBottomGreenRange(displayChance);
+  let targetCircleAngle;
+
+  if (rigMode === "win_always" || rigMode === "win_once") {
+    // Гарантированно в нижней зелёной зоне (вокруг 180°)
+    const offset = (Math.random() * 2 - 1) * Math.max(1, half * 0.75);
+    targetCircleAngle = (180 + offset + 360) % 360;
+  } else if (rigMode === "lose_always") {
+    // Гарантированно вне зелёной зоны
+    const minOut = half + 8;
+    const maxOut = 180;
+    const span = Math.max(5, maxOut - minOut);
+    const sign = Math.random() < 0.5 ? -1 : 1;
+    targetCircleAngle = (180 + sign * (minOut + Math.random() * span) + 360) % 360;
+  } else {
+    // Честный случайный угол на всём круге 0..360°
+    targetCircleAngle = Math.random() * 360;
   }
 
-  const winHalfDeg = Math.min(175, Math.max(6, ((actualChance / 100) * 360) / 2));
-  const stopAngle = isWin
-    ? (180 - winHalfDeg * 0.75 + Math.random() * (winHalfDeg * 1.5))
-    : ((180 + winHalfDeg + 14 + Math.random() * Math.max(10, 360 - winHalfDeg * 2 - 28)) % 360);
+  // Переводим угол точки на круге (180 + rotorDeg) в угол поворота ротора
+  const desiredRotorAngle = ((targetCircleAngle - 180) % 360 + 360) % 360;
 
   const rotor = document.getElementById("arrowRotor");
   const startDeg = state.currentRotorDeg % 360;
@@ -2744,41 +2764,56 @@ async function runUpgrade() {
   rotor.style.transform = `rotate(${startDeg}deg)`;
   void rotor.offsetWidth;
 
-  const deltaDeg = 360 * 7 + ((stopAngle - startDeg + 360) % 360);
-  const targetDeg = startDeg + deltaDeg;
+  const deltaDeg = 360 * 7 + ((desiredRotorAngle - startDeg + 360) % 360);
+  const finalRotorDeg = startDeg + deltaDeg;
 
   rotor.style.transition = "transform 5.2s cubic-bezier(0.08, 0.88, 0.14, 1)";
-  rotor.style.transform = `rotate(${targetDeg}deg)`;
+  rotor.style.transform = `rotate(${finalRotorDeg}deg)`;
 
-  setTimeout(() => {
-    rotor.style.transition = "transform 0.55s cubic-bezier(0.22, 1, 0.36, 1)";
-    rotor.style.transform = `rotate(${targetDeg + (isWin ? 4 : -4)}deg)`;
+  // Строгая проверка: попал ли указатель именно в нижнюю зелёную зону
+  const landedCircleAngle = getPointerCircleAngle(finalRotorDeg);
+  const hitGreenZone = isAngleInBottomGreenZone(landedCircleAngle, displayChance);
 
-    setTimeout(() => {
-      rotor.style.transition = "transform 0.35s ease-out";
-      rotor.style.transform = "rotate(0deg)";
-      state.currentRotorDeg = 0;
+  setTimeout(async () => {
+    let serverInv = null;
+    try {
+      const finRes = await fetch("/api/upgrade-finalize", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          user_id: tgUser.id,
+          inv_idx: state.selectedInvIdx,
+          target_id: targetItem.id,
+          hit_green: hitGreenZone
+        })
+      });
+      const finData = await finRes.json();
+      if (finData.ok && Array.isArray(finData.inventory)) {
+        serverInv = finData.inventory;
+      }
+    } catch (e) {}
 
-      setTimeout(() => {
-        state.spinning = false;
-        state.upgradingLock = false;
-        state._lockedChance = 0;
+    state.spinning = false;
+    state.upgradingLock = false;
+    state._lockedChance = 0;
+    state.currentRotorDeg = finalRotorDeg % 360;
 
-        if (serverInv) {
-          state.inventory = serverInv;
-        }
-        state.selectedInvIdx = 0;
-        autoFixTargetIfNeeded();
+    if (serverInv) {
+      state.inventory = serverInv;
+    } else {
+      state.inventory.splice(state.selectedInvIdx, 1);
+      if (hitGreenZone) state.inventory.unshift({ ...targetItem });
+    }
+    state.selectedInvIdx = 0;
+    autoFixTargetIfNeeded();
 
-        if (isWin) {
-          notify(`УСПЕХ: ${targetItem.name} (${targetItem.price} ⭐️)`);
-        } else {
-          notify("ПРОВАЛ: предмет сгорел");
-        }
-        refreshAll();
-      }, 360);
-    }, 560);
-  }, 5250);
+    if (hitGreenZone) {
+      notify(`ПОПАЛ В ЗЕЛЁНУЮ ЗОНУ! Выигрыш: ${targetItem.name} (${targetItem.price} ⭐️)`);
+    } else {
+      notify("МИМО ЗЕЛЁНОЙ ЗОНЫ: предмет сгорел");
+    }
+    refreshAll();
+  }, 5300);
 }
 
 const STAR_PRIZES = [1, 2, 3, 4, 5, 6, 7, 8];
@@ -2860,7 +2895,7 @@ async function spinDailyBonus() {
 
   buildDailyTape(wonStars);
 
-  const slotWidth = 92; // 84px + 4px margin слева и справа
+  const slotWidth = 92;
   const drumWrap = document.querySelector(".daily-drum-wrap");
   const centerView = (drumWrap ? drumWrap.offsetWidth : 320) / 2;
   const offset = (34 * slotWidth) + (slotWidth / 2) - centerView + (Math.random() * 14 - 7);
@@ -2983,7 +3018,6 @@ async def api_sell(request):
 
 
 async def api_daily_spin(request):
-    """Ежедневная рулетка 1–8 ⭐️: серверный взвешенный рандом (выше награда = ниже шанс)."""
     body = await request.json()
     uid = int(body.get("user_id", 0))
     if uid <= 0:
@@ -2997,7 +3031,6 @@ async def api_daily_spin(request):
             "daily_cd": data["daily_cd"],
         })
 
-    # Взвешенный шанс: 1⭐️ (35%), 2⭐️ (26%), 3⭐️ (15%), 4⭐️ (10%), 5⭐️ (6%), 6⭐️ (4%), 7⭐️ (2.5%), 8⭐️ (1.5%)
     rewards = [1, 2, 3, 4, 5, 6, 7, 8]
     weights = [35.0, 26.0, 15.0, 10.0, 6.0, 4.0, 2.5, 1.5]
     won_stars = random.choices(rewards, weights=weights, k=1)[0]
@@ -3067,7 +3100,7 @@ async def api_dop_claim(request):
     })
 
 
-async def api_upgrade(request):
+async def api_upgrade_prepare(request):
     body = await request.json()
     uid = int(body.get("user_id", 0))
     inv_idx = int(body.get("inv_idx", 0))
@@ -3079,61 +3112,56 @@ async def api_upgrade(request):
 
     data = await get_user_data(uid)
     inv = data["inventory"]
-    rig_mode = data["rig_mode"]
-
     if not (0 <= inv_idx < len(inv)):
-        return web.json_response({"ok": False, "error": "Предмет не найден в инвентаре", "inventory": inv})
+        return web.json_response({"ok": False, "error": "Предмет не найден в инвентаре"})
 
-    source_item = inv[inv_idx]
-    inv_price = float(source_item.get("price", 0))
+    inv_price = float(inv[inv_idx].get("price", 0))
     target_price = float(target_item["price"])
+    if target_price <= inv_price:
+        return web.json_response({"ok": False, "error": "Цель должна быть дороже"})
 
+    rig_mode = data["rig_mode"]
+    if rig_mode == "win_once":
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("UPDATE users SET rig_mode = 'normal' WHERE user_id = ?", (uid,))
+            await db.commit()
+        asyncio.create_task(sync_db_to_github())
+
+    return web.json_response({"ok": True, "rig_mode": rig_mode})
+
+
+async def api_upgrade_finalize(request):
+    body = await request.json()
+    uid = int(body.get("user_id", 0))
+    inv_idx = int(body.get("inv_idx", 0))
+    target_id = str(body.get("target_id", "")).strip()
+    hit_green = bool(body.get("hit_green", False))
+
+    target_item = GIFTS_BY_ID.get(target_id)
+    if uid <= 0 or not target_item:
+        return web.json_response({"ok": False, "error": "Неверная цель апгрейда"})
+
+    data = await get_user_data(uid)
+    inv = data["inventory"]
+    if not (0 <= inv_idx < len(inv)):
+        return web.json_response({"ok": False, "error": "Предмет не найден", "inventory": inv})
+
+    inv_price = float(inv[inv_idx].get("price", 0))
+    target_price = float(target_item["price"])
     if target_price <= inv_price:
         return web.json_response({"ok": False, "error": "Цель должна быть дороже", "inventory": inv})
 
-    # Серверный расчёт честного шанса
-    base_chance = calc_upgrade_chance(inv_price, target_price)
+    # Выигрыш начисляется только при реальном попадании стрелки в зелёную зону
     inv.pop(inv_idx)
-
-    reset_rig_to_normal = False
-    if rig_mode == "lose0":
-        is_win = False
-    elif rig_mode == "win100":
-        is_win = True
-    elif rig_mode == "win100_once":
-        is_win = True
-        reset_rig_to_normal = True
-    else:
-        effective_chance = base_chance
-        if rig_mode == "boost35":
-            effective_chance = min(95.0, base_chance + 35.0)
-        elif rig_mode == "boost15":
-            effective_chance = min(90.0, base_chance + 15.0)
-        is_win = (random.random() * 100.0) < effective_chance
-
-    if is_win:
+    if hit_green:
         inv.insert(0, dict(target_item))
 
     async with aiosqlite.connect(DB_PATH) as db:
-        if reset_rig_to_normal:
-            await db.execute(
-                "UPDATE users SET inventory = ?, rig_mode = 'normal' WHERE user_id = ?",
-                (json.dumps(inv), uid),
-            )
-        else:
-            await db.execute(
-                "UPDATE users SET inventory = ? WHERE user_id = ?",
-                (json.dumps(inv), uid),
-            )
+        await db.execute("UPDATE users SET inventory = ? WHERE user_id = ?", (json.dumps(inv), uid))
         await db.commit()
 
     asyncio.create_task(sync_db_to_github())
-    return web.json_response({
-        "ok": True,
-        "win": is_win,
-        "chance": base_chance,
-        "inventory": inv,
-    })
+    return web.json_response({"ok": True, "win": hit_green, "inventory": inv})
 
 
 async def api_promo(request):
@@ -3304,7 +3332,8 @@ async def start_web():
     app.router.add_post("/api/sell", api_sell)
     app.router.add_post("/api/daily-spin", api_daily_spin)
     app.router.add_post("/api/dop-claim", api_dop_claim)
-    app.router.add_post("/api/upgrade", api_upgrade)
+    app.router.add_post("/api/upgrade-prepare", api_upgrade_prepare)
+    app.router.add_post("/api/upgrade-finalize", api_upgrade_finalize)
     app.router.add_post("/api/promo", api_promo)
     app.router.add_post("/api/withdraw", api_withdraw)
     app.router.add_get("/api/invoice", api_invoice)
