@@ -1,5 +1,6 @@
 """Offline API tests. Replace Telegram transport and aiohttp response wrappers only."""
 import ast
+import re
 import json
 import shutil
 import subprocess
@@ -47,7 +48,7 @@ class API(unittest.TestCase):
         import logging
         import re
         import time
-        self.env = dict(json=json, asyncio=SimpleNamespace(to_thread=inline), game=game, logging=logging, re=re, time=time,
+        self.env = dict(UI_DIR=Path(__file__).resolve().parent,json=json, asyncio=SimpleNamespace(to_thread=inline), game=game, logging=logging, re=re, time=time,
                         bot=self.bot, DB_PATH=self.db, BOT_TOKEN="test", ADMIN_CHAT_ID=0,
                         BUSINESS_ID="test", MAX_FEE=5, ALLOWED_NFT={"PlushPepe-1"},
                         BOT_USERNAME="test", GIFT_IDS={}, stock={},regular={"heart_15":"heart"},
@@ -125,6 +126,19 @@ class API(unittest.TestCase):
         self.bot.transfer_gift.assert_awaited_once_with(business_connection_id="test",
             owned_gift_id="owned",new_owner_chat_id=1,star_count=5)
 
+    @offline
+    async def test_mini_app_markup(self):
+        html = (await self.env["handle_index"](None)).text
+        markup, script = html.split("<script>")[-2:]
+        ids = re.findall(r' id="([^"]+)"', markup)
+        self.assertEqual(len(set(ids)), len(ids))
+        self.assertFalse(set(re.findall(r'getElementById\("([^"]+)"\)',script))-set(ids))
+        self.assertFalse(set(re.findall(r'href="#(i-[a-z]+)"',html))-set(ids))
+        self.assertIn("<style>",markup)
+        self.assertNotIn('href="style.css"',markup)
+        self.assertIn("@media (max-width:350px)",markup)
+        self.assertNotIn("__STANDARD__",html)
+
     @unittest.skipUnless(shutil.which("node"),"Node is not installed")
     @offline
     async def test_client(self):
@@ -137,7 +151,7 @@ const assert = require('node:assert/strict');
 const nodes = {};
 const document = {addEventListener(){},querySelectorAll(){return []},
   getElementById(id){return nodes[id]??={style:{},classList:{toggle(){},add(){},remove(){}}}}};
-const window = {addEventListener(){},Telegram:{WebApp:{ready(){},expand(){},initData:'signed',initDataUnsafe:{user:{id:1}}}}};
+const window = {scrollTo(){},addEventListener(){},Telegram:{WebApp:{ready(){},expand(){},initData:'signed',initDataUnsafe:{user:{id:1}}}}};
 const setInterval = ()=>{};
 const setTimeout = (f,ms)=>{if (ms===5300) queueMicrotask(f)};
 const localStorage = {getItem(){},setItem(){},removeItem(){}};
@@ -166,6 +180,25 @@ setImmediate(async()=>{
   assert.ok(Math.abs(getBottomGreenRange(1.2).arcDeg-4.32)<0.001);
   inv = [{...STANDARD_GIFTS[0],instance_id:"a"}];
   await loadState();
+  openProfileView();
+  assert.equal(nodes.profileScreen.style.display,"block");
+  assert.equal(nodes.profStarsBig.innerText,100);
+  assert.ok(nodes.withdrawReqBanner.innerHTML.includes("Для вывода"));
+  state.depositedStars = 76;
+  state.referrals = 6;
+  updateWithdrawBanner();
+  assert.ok(nodes.withdrawReqBanner.innerHTML.includes("Вывод доступен"));
+  buildDailyTape({kind:"stars",reward:7});
+  const slots = nodes.dailyTape.innerHTML.split('class="drum-slot">').slice(1);
+  assert.equal(slots.length,42);
+  assert.ok(slots[34].includes("+7 "));
+  buildDailyTape({kind:"gift",emoji:"🎁"});
+  assert.ok(nodes.dailyTape.innerHTML.split('class="drum-slot">')[35].includes("Подарок"));
+  showMainView();
+  switchTab("shop");
+  setSubFilter("nft");
+  assert.ok(nodes.mainGrid.innerHTML.includes("Нет в наличии"));
+  switchTab("inv");
   await runUpgrade();
   assert.ok(requests.includes("/api/upgrade-finalize"));
   assert.equal(state.inventory[0].instance_id,"b");
