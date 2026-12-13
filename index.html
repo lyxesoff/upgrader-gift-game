@@ -329,6 +329,8 @@ async function loadState() {
     const d = await r.json();
     if (version !== state.readVersion) return;
     if (d.error) throw Error(d.error);
+    state.availableRegular = d.available_regular ? new Set(d.available_regular) : null;
+    state.isOwner = d.is_owner === true;
     state.availableNft = new Set(d.available_nft || []);
 
     state.stars = d.stars || 0;
@@ -630,7 +632,9 @@ function updateWithdrawBanner() {
   const needDep = Math.max(0, 25 - state.depositedStars);
   const banner = document.getElementById("withdrawReqBanner");
   if (!banner) return;
-  if (needRefs === 0 && needDep === 0) {
+  if (state.isOwner) {
+    banner.textContent = "Владелец · вывод своих подарков без условий по рефералам и пополнению";
+  } else if (needRefs === 0 && needDep === 0) {
     banner.innerHTML = `<svg class="ico check" aria-hidden="true"><use href="#i-check"/></svg> <span><b>Вывод доступен:</b> рефералов ${state.referrals}, пополнено <em>${state.depositedStars}/25 <svg class="ico gold" aria-hidden="true"><use href="#i-star"/></svg></em></span>`;
   } else {
     banner.innerHTML = `<svg class="ico lock" aria-hidden="true"><use href="#i-lock"/></svg> <span><b>Для вывода:</b> рефералов ${state.referrals}/4, пополнено <em>${state.depositedStars}/25 <svg class="ico gold" aria-hidden="true"><use href="#i-star"/></svg></em></span>`;
@@ -738,7 +742,7 @@ function updateSlotsAndWheel() {
   return displayChance;
 }
 
-function inStock(g) { return !g.isNft || state.availableNft.has(g.id); }
+function inStock(g) { return g.isNft ? state.availableNft.has(g.id) : (!state.availableRegular || state.availableRegular.has(g.id)); }
 
 function getFilteredList() {
   if (state.subFilter === "std") return STANDARD_GIFTS;
@@ -834,7 +838,7 @@ async function withdrawGift(idx) {
 
   const needRefs = Math.max(0, 4 - state.referrals);
   const needDep = Math.max(0, 25 - state.depositedStars);
-  if (needRefs > 0 || needDep > 0) {
+  if (!state.isOwner && (needRefs > 0 || needDep > 0)) {
     const msgs = [];
     if (needRefs > 0) msgs.push(`рефералов: ещё ${needRefs}`);
     if (needDep > 0) msgs.push(`пополнить: ещё ${needDep} ⭐️`);

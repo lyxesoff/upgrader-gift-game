@@ -4,6 +4,18 @@ from decimal import Decimal
 from pathlib import Path
 
 import mechanics as game
+import roles
+
+
+def mode():
+    value = os.getenv("GAME_MODE", "legacy")
+    if value not in ("legacy", "pilot", "live"):
+        raise RuntimeError("Invalid GAME_MODE")
+    return value
+
+
+def schema_name():
+    return "upgrader" if mode() == "legacy" else "upgrader_live"
 
 
 def backend(env):
@@ -64,14 +76,16 @@ def transaction(target, action, *args):
         db.execute("SET LOCAL statement_timeout = '20s'")
         # Equivalent to SQLite BEGIN IMMEDIATE across workers, including stock and referrals.
         db.execute("SELECT pg_advisory_xact_lock(761029303)")
-        db.execute("SET LOCAL search_path TO upgrader, pg_catalog")
+        db.execute(f"SET LOCAL search_path TO {schema_name()}, pg_catalog")
         return action(db, *args)
 
 
 def create_schema(db, seed=True):
     schema = Path(__file__).with_name("postgres.sql").read_text(encoding="utf8")
     # No query parameters here. Send the complete DDL in one transaction.
-    db.execute(schema)
+    db.execute(schema.replace("upgrader", schema_name()))
+    db.execute(roles.DDL)
+    db.execute(roles.INDEX)
     if not seed:
         return
     with db.conn.cursor() as cur:
@@ -86,6 +100,8 @@ def stats(db):
 
 
 def bootstrap(db, allow_empty=False):
+    if db.execute("SELECT to_regnamespace('upgrader_live')").fetchone()[0]:
+        raise RuntimeError("Live bank exists. Restore GAME_MODE=pilot or live before restarting.")
     if not db.execute("SELECT to_regclass('upgrader.users')").fetchone()[0]:
         if db.execute("SELECT to_regclass('public.users')").fetchone()[0]:
             if db.execute("SELECT EXISTS(SELECT 1 FROM public.users)").fetchone()[0]:
@@ -96,7 +112,53 @@ def bootstrap(db, allow_empty=False):
     return stats(db)
 
 
+def open_live(db, bot_id, opening_nano, allow_create):
+    # The initial reserve belongs to the previous period and is immutable across restarts.
+    exists = db.execute("SELECT to_regnamespace('upgrader_live')").fetchone()[0]
+    if not exists:
+        if not allow_create or opening_nano < 0:
+            raise RuntimeError("New live schema requires pilot mode and INIT_EMPTY_DB=1")
+        create_schema(db, seed=False)
+        db.execute("""CREATE TABLE opening_reserve (
+            singleton boolean PRIMARY KEY CHECK(singleton), bot_id bigint NOT NULL,
+            nano numeric(30,0) NOT NULL CHECK(nano >= 0), created timestamptz DEFAULT now())""")
+        db.execute("INSERT INTO opening_reserve(singleton,bot_id,nano) VALUES(true,?,?)",
+                   (bot_id, str(opening_nano)))
+    row = db.execute("SELECT bot_id,nano::text FROM opening_reserve WHERE singleton").fetchone()
+    if not row or row[0] != bot_id:
+        raise RuntimeError("Wrong Telegram bot for this database")
+    if exists:
+        for table in LIVE_TABLES:
+            if not db.execute("SELECT to_regclass(?)", ("upgrader_live." + table,)).fetchone()[0]:
+                raise RuntimeError("Missing live table: " + table)
+    db.execute("REVOKE ALL ON SCHEMA upgrader_live FROM PUBLIC")
+    db.execute("REVOKE ALL ON ALL TABLES IN SCHEMA upgrader_live FROM PUBLIC")
+    for role in ("anon", "authenticated", "service_role"):
+        if db.execute("SELECT 1 FROM pg_roles WHERE rolname=?", (role,)).fetchone():
+            db.execute(f"REVOKE ALL ON SCHEMA upgrader_live FROM {role}")
+            db.execute(f"REVOKE ALL ON ALL TABLES IN SCHEMA upgrader_live FROM {role}")
+            db.execute(f"REVOKE ALL ON ALL SEQUENCES IN SCHEMA upgrader_live FROM {role}")
+    for table in LIVE_TABLES:
+        db.execute(f"ALTER TABLE upgrader_live.{table} ENABLE ROW LEVEL SECURITY")
+    roles.bootstrap(db, int(os.environ["ADMIN_ID"]))
+    return dict(stats(db), opening=int(row[1]))
+
+
+LIVE_TABLES = ("staff_roles", "users", "referral_links_used", "promocodes", "promo_activations",
+               "operations", "payments", "withdrawals", "ledger", "stock", "checkout_holds",
+               "opening_reserve")
+
+
+def initialize_live(target, bot_id, opening_nano):
+    if not is_pg(target) or mode() == "legacy":
+        raise RuntimeError("Live bank requires PostgreSQL and GAME_MODE=pilot or live")
+    return transaction(target, open_live, bot_id, opening_nano,
+                       mode() == "pilot" and os.getenv("INIT_EMPTY_DB") == "1")
+
+
 def initialize(target):
+    if mode() != "legacy":
+        raise RuntimeError("Use initialize_live for the live bank")
     if is_pg(target):
         if Path(os.getenv("DB_PATH","upgrader.db")).is_file():
             raise RuntimeError("SQLite file exists. Review or import before switching to PostgreSQL.")

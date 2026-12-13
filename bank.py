@@ -39,15 +39,19 @@ def sent_count(db):
     return db.execute("SELECT count(*) FROM withdrawals WHERE status='sent'").fetchone()[0]
 
 
-async def read_balance(bot, tx):
-    # A withdrawal settling during the request can invalidate an earlier snapshot.
-    sent = await tx(sent_count)
+async def current_total(bot):
     try:
         result = await bot.get_my_star_balance(request_timeout=6)
         total = result.amount * UNIT + (result.nanostar_amount or 0)
     except Exception as exc:
         raise game.Reject("Telegram не подтвердил баланс банка. Повтори позже.") from exc
-    return total, sent, time.monotonic()
+    return total
+
+
+async def read_balance(bot, tx):
+    sent = await tx(sent_count)
+    stamp = time.monotonic()
+    return await current_total(bot), sent, stamp
 
 
 def report(db, snapshot, hold):
@@ -65,7 +69,10 @@ def report(db, snapshot, hold):
         pending += units(json.loads(row["item"])["price"])
     checkout = units(db.execute("SELECT coalesce(sum(amount),0) FROM checkout_holds").fetchone()[0])
     unpaid = balances + inventory + pending + checkout
-    reserve = None if hold is None or not hold.strip() else units(hold)
+    if isinstance(hold, int):
+        reserve = hold
+    else:
+        reserve = None if hold is None or not hold.strip() else units(hold)
     return dict(total=total, balances=balances, inventory=inventory, pending=pending,
                 checkout=checkout, hold=reserve, free=None if reserve is None else total-unpaid-reserve)
 
@@ -79,7 +86,8 @@ def describe(data):
     if data["hold"] is None:
         lines.append("Резерв старых обязательств не задан. Покупки, выводы и награды приостановлены.")
     else:
-        lines.append("Дополнительный резерв: " + amount(data["hold"]))
+        lines.append("Исключено из игры: " + amount(data["hold"]))
+        lines.append("Игровой банк: " + amount(data["total"] - data["hold"]) + " ⭐")
         free = data["free"]
         lines.append(("Свободно: " if free >= 0 else "Дефицит: ") + amount(abs(free)) + " ⭐")
     return "\n".join(lines)
@@ -94,6 +102,10 @@ def execute(db, uid, kind, body, key, stock, regular, snapshot, hold):
     free = report(db,snapshot,hold)["free"]
     if free is None:
         raise game.Reject("Идёт сверка банка. Операция приостановлена.")
+    if isinstance(hold, int) and kind in ("buy", "upgrade-prepare"):
+        gift = game.GIFTS_BY_ID.get(body.get("gift_id" if kind == "buy" else "target_id"))
+        if gift and not gift["isNft"] and gift["id"] not in regular:
+            raise game.Reject("Telegram сейчас не предлагает этот подарок")
     extra = 0
     if kind == "upgrade-prepare":
         source = next((i for i in data["inventory"] if i["instance_id"] == body.get("instance_id")),None)

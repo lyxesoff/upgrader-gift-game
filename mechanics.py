@@ -2,6 +2,7 @@
 import hashlib
 import hmac
 import json
+import roles
 import secrets
 import sqlite3
 import time
@@ -210,6 +211,8 @@ def initialize(path):
             if col_sql.split()[5] not in {r[1] for r in db.execute("PRAGMA table_info(users)")}:
                 db.execute(col_sql)
         db.executemany("INSERT OR IGNORE INTO promocodes(code,reward,max_uses) VALUES(?,?,?)", INITIAL_PROMOS)
+        db.execute(roles.DDL)
+        db.execute(roles.INDEX)
         db.execute("""CREATE TABLE IF NOT EXISTS operations(
             uid INTEGER, key TEXT, kind TEXT, params TEXT, result TEXT, created INTEGER,
             PRIMARY KEY(uid,key))""")
@@ -284,15 +287,15 @@ def adjust(db, uid, amount, progress=0):
         raise Reject("Недостаточно ⭐️")
 
 
-def valid_invoice(uid, payload, currency, amount):
+def valid_invoice(uid, payload, currency, amount, prefix='upg'):
     return (currency == "XTR" and type(amount) is int and 1 <= amount <= 100000
-            and payload == f"upg:{uid}:{amount}")
+            and payload == f"{prefix}:{uid}:{amount}")
 
 
-def credit(db, uid, charge, payload, currency, amount):
+def credit(db, uid, charge, payload, currency, amount, prefix="upg"):
     # Legacy invoices already issued before deployment can still be settled.
-    if not charge or not (valid_invoice(uid, payload, currency, amount) or
-                          (payload == f"upg_topup_{amount}" and currency == "XTR" and 0 < amount <= 10**10)):
+    if not charge or not (valid_invoice(uid, payload, currency, amount, prefix) or
+                          (prefix == "upg" and payload == f"upg_topup_{amount}" and currency == "XTR" and 0 < amount <= 10**10)):
         raise Reject("Проверьте платёж")
     if not db.execute("INSERT INTO payments VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING",
                       (charge, uid, amount, payload, int(time.time()))).rowcount:
@@ -417,7 +420,8 @@ def operate(db, uid, kind, body, key, stock, regular):
         adjust(db,uid,EXTRA_CASE_REWARD_STARS)
         db.execute("UPDATE users SET dop_progress=0 WHERE user_id=?", (uid,))
     elif kind == "withdraw":
-        if data["referrals"] < WITHDRAW_MIN_REFERRALS or data["deposited_stars"] < WITHDRAW_MIN_DEPOSIT:
+        if roles.role(db,uid) != "owner" and (
+                data["referrals"] < WITHDRAW_MIN_REFERRALS or data["deposited_stars"] < WITHDRAW_MIN_DEPOSIT):
             raise Reject("Для вывода нужно 4 реферала и пополнение на 25 ⭐")
         if item["isNft"]:
             serial = item.get("serial") or available(db,item,stock,item["instance_id"])

@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, patch
 import mechanics as game
 import storage
 import bank
+import roles
 from test_mechanics import signed
 
 
@@ -51,7 +52,7 @@ class API(unittest.TestCase):
         import logging
         import re
         import time
-        self.env = dict(bank=bank,UI_DIR=Path(__file__).resolve().parent,json=json, asyncio=SimpleNamespace(to_thread=inline), game=game, logging=logging, re=re, time=time,
+        self.env = dict(roles=roles,MODE="legacy",OPENING=None,INVOICE_PREFIX="upg",bank=bank,UI_DIR=Path(__file__).resolve().parent,json=json, asyncio=SimpleNamespace(to_thread=inline), game=game, logging=logging, re=re, time=time,
                         bot=self.bot, DATABASE=self.db, storage=storage, os=SimpleNamespace(getenv={"BANK_HOLD_STARS":"0","PAYMENTS_ENABLED":"1"}.get), BOT_TOKEN="test", ADMIN_CHAT_ID=0,
                         BUSINESS_ID="test", MAX_FEE=5, ALLOWED_NFT={"PlushPepe-1"},
                         BOT_USERNAME="test", GIFT_IDS={}, stock={},regular={"heart_15":"heart"},
@@ -60,7 +61,7 @@ class API(unittest.TestCase):
                         web=SimpleNamespace(json_response=lambda value,status=200,**kw:(status,value),
                                             Response=SimpleNamespace))
         tree = ast.parse(Path(__file__).with_name("bot.py").read_text(encoding="utf8"))
-        names = {"api_handler","match_regular","refresh_gifts","settle","deliver","snapshot","tx",
+        names = {"permitted","allowed","payments_ready","bank_hold","api_handler","match_regular","refresh_gifts","settle","deliver","snapshot","tx",
                  "history","handle_index","is_admin_check"}
         tree.body = [n for n in tree.body if getattr(n,"name","") in names or
                      (isinstance(n,ast.Assign) and getattr(n.targets[0],"id","")=="APP_HTML")]
@@ -73,6 +74,74 @@ class API(unittest.TestCase):
                                   "Idempotency-Key":key},path="/api/"+kind,
                                   query=kwargs,json=AsyncMock(return_value=kwargs))
         return await self.env["api_handler"](request)
+
+    @offline
+    async def test_closed_launch(self):
+        self.env.update(MODE="pilot",ADMIN_CHAT_ID=3,OPENING=70*bank.UNIT,INVOICE_PREFIX="upg-live-v1")
+        tx = self.env["tx"]
+        await tx(roles.bootstrap,3)
+        self.assertEqual((await self.call("state"))[0],403)
+        self.assertEqual((await self.call("invoice",amount="25"))[0],403)
+        self.bot.create_invoice_link.assert_not_awaited()
+        auth = signed(3)
+        self.assertTrue((await self.call("state",auth=auth))[1]["is_owner"])
+        # The fixture has 500 in legacy player liabilities, the opening reserve is separate.
+        funds = self.bot.get_my_star_balance.return_value
+        funds.amount = 570
+        self.assertIn("link",(await self.call("invoice",auth=auth,amount="25"))[1])
+        payload = self.bot.create_invoice_link.await_args.kwargs["payload"]
+        self.assertEqual(payload,"upg-live-v1:3:25")
+        with self.assertRaises(game.Reject):
+            await tx(game.credit,3,"old","upg:3:25","XTR",25,"upg-live-v1")
+        await tx(bank.reserve_checkout,"q",3,25)
+        for expected in (True,False):
+            self.assertEqual(await tx(game.credit,3,"real",payload,"XTR",25,"upg-live-v1"),expected)
+        funds.amount += 25
+        self.assertFalse((await self.call("buy",auth=auth,gift_id="bear_15"))[1]["ok"])
+        item = (await self.call("buy",auth=auth,gift_id="heart_15"))[1]["purchased"]
+        storage.initialize(self.db)
+        data = (await self.call("state",auth=auth))[1]
+        self.assertEqual((data["stars"],data["inventory"]),(10,[item]))
+        self.env["MODE"]="live"
+        other = (await self.call("withdraw","wrong-user-01",instance_id=item["instance_id"]))[1]
+        self.assertFalse(other["ok"])
+        self.bot.send_gift.assert_not_awaited()
+        for _ in range(2):
+            res = (await self.call("withdraw","owner-gift-01",auth=auth,instance_id=item["instance_id"]))[1]
+            self.assertTrue(res["sent"])
+        self.bot.send_gift.assert_awaited_once_with(user_id=3,gift_id="heart",text="🎁 Ваш подарок от UpgraderGift!")
+        funds.amount -= 15
+        report = await tx(bank.report,await bank.read_balance(self.bot,tx),self.env["OPENING"])
+        self.assertEqual(report["free"],0)
+
+    @offline
+    async def test_permissions(self):
+        tx = self.env["tx"]
+        self.env["ADMIN_CHAT_ID"]=11
+        await tx(roles.bootstrap,11)
+        allowed = self.env["permitted"]
+        for uid,role in ((2,"admin"),(3,"admin"),(4,"moderator")):
+            await tx(roles.assign,11,uid,role)
+            event = SimpleNamespace(chat=SimpleNamespace(type="private"),from_user=SimpleNamespace(id=uid))
+            self.assertTrue(await allowed(event,"moderator"))
+            self.assertEqual(await allowed(event,"admin"),role=="admin")
+            self.assertFalse(await allowed(event,"owner"))
+            with self.assertRaises(PermissionError):
+                await tx(roles.assign,uid,5,"admin")
+            event.chat.type="group"
+            self.assertFalse(await allowed(event,"moderator"))
+            await tx(game.credit,uid,str(uid),f"upg:{uid}:15","XTR",15)
+            self.bot.get_my_star_balance.return_value.amount += 15
+            gift = (await self.call("buy",auth=signed(uid),gift_id="heart_15"))[1]["purchased"]
+            self.assertFalse((await self.call("withdraw","withdraw-0001",auth=signed(uid),
+                                 is_owner=True,instance_id=gift["instance_id"]))[1]["ok"])
+        self.bot.send_gift.assert_not_awaited()
+        await tx(roles.assign,11,2,"user")
+        self.assertEqual(await tx(roles.role,2),"user")
+        with self.assertRaises(ValueError):
+            await tx(roles.assign,11,11,"admin")
+        with self.assertRaises(RuntimeError):
+            await tx(roles.bootstrap,2)
 
     @offline
     async def test_api(self):

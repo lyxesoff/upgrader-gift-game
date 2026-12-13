@@ -5,6 +5,8 @@ import os
 import time
 import storage
 import bank
+import roles
+from html import escape
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, CommandObject, Command
@@ -44,6 +46,27 @@ ALLOWED_NFT = set(json.loads(os.getenv("NFT_SERIALS", "[]")))
 MAX_FEE = int(os.getenv("MAX_TRANSFER_STARS", "0"))
 GIFT_IDS = json.loads(os.getenv("GIFT_IDS", "{}"))
 regular, stock = {}, {}
+MODE = storage.mode()
+INVOICE_PREFIX = "upg" if MODE == "legacy" else "upg-live-v1"
+OPENING = None
+
+
+def bank_hold():
+    if MODE == "legacy":
+        return os.getenv("BANK_HOLD_STARS")
+    return OPENING
+
+
+def payments_ready():
+    if os.getenv("PAYMENTS_ENABLED") != "1":
+        return False
+    if MODE == "legacy":
+        return bank.configured(bank_hold())
+    return OPENING is not None and bool(regular)
+
+
+def allowed(uid):
+    return MODE != "pilot" or is_admin_check(uid)
 
 
 async def tx(action, *args):
@@ -61,11 +84,13 @@ class AdminStates(StatesGroup):
 
     waiting_bal_username = State()
 
-def admin_main_kb():
+def admin_main_kb(owner):
     kb = InlineKeyboardBuilder()
-    kb.button(text="🎟 Сделать промокод", callback_data="adm:new_promo")
+    if owner:
+        kb.button(text="🎟 Сделать промокод", callback_data="adm:new_promo")
     kb.button(text="💰 Балансы игроков", callback_data="adm:bal_user")
-    kb.button(text="📋 Список промокодов", callback_data="adm:list_promos")
+    if owner:
+        kb.button(text="📋 Список промокодов", callback_data="adm:list_promos")
     kb.adjust(1)
     return kb.as_markup()
 
@@ -77,6 +102,9 @@ def fmt_num(val: float) -> str:
 @dp.message(CommandStart())
 async def cmd_start(message: Message, command: CommandObject):
     user = message.from_user
+    if not allowed(user.id):
+        await message.answer("Идёт закрытая проверка.")
+        return
 
     ref_id = None
     if command.args and command.args.startswith("ref_"):
@@ -99,14 +127,51 @@ async def cmd_start(message: Message, command: CommandObject):
     )
 
 
+async def permitted(event, level):
+    msg = getattr(event, "message", event)
+    if not msg or msg.chat.type != "private" or not allowed(event.from_user.id):
+        return False
+    uid = event.from_user.id
+    if is_admin_check(uid):
+        return True
+    name = await tx(roles.role, uid)
+    return ((name == "admin" and level in ("admin", "moderator"))
+            or (name == "moderator" and level == "moderator"))
+
+
+@dp.message(Command("role"))
+async def change_role(message: Message, command: CommandObject):
+    if not await permitted(message, "owner"):
+        return
+    try:
+        raw, name = (command.args or "").split()
+        uid = int(raw)
+        await tx(roles.assign, message.from_user.id, uid, name)
+    except (ValueError, PermissionError):
+        await message.answer("Формат /role ID admin|moderator|user. Роль владельца защищена.")
+        return
+    await message.answer(f"{uid} · {name}")
+
+
+@dp.message(Command("roles"))
+async def list_roles(message: Message):
+    if not await permitted(message, "owner"):
+        return
+    rows = await tx(roles.staff)
+    for i in range(0, len(rows), 90):
+        await message.answer(chr(10).join(f"{r[0]} · {r[1]}" for r in rows[i:i+90]))
+
+
 @dp.message(Command("bank"))
 async def cmd_bank(message: Message):
-    if not is_admin_check(message.from_user.id) or message.chat.type != "private":
+    if not await permitted(message, "admin"):
         return
     try:
         snapshot = await bank.read_balance(bot, tx)
-        info = await tx(bank.report, snapshot, os.getenv("BANK_HOLD_STARS"))
+        info = await tx(bank.report, snapshot, bank_hold())
         text = bank.describe(info)
+        text += f"\nРежим: {MODE} · пополнения: " + ("вкл" if payments_ready() else "выкл")
+        text += "\nДоступные подарки: " + (", ".join(sorted(regular)) or "нет")
     except game.Reject as exc:
         text = str(exc)
     except Exception:
@@ -117,7 +182,7 @@ async def cmd_bank(message: Message):
 
 @dp.message(Command("dbstatus"))
 async def dbstatus(message: Message, command: CommandObject):
-    if not is_admin_check(message.from_user.id) or message.chat.type != "private":
+    if not await permitted(message, "moderator"):
         return
     raw = (command.args or str(message.from_user.id)).strip()
     if not raw.isdecimal() or not 0 < int(raw) < 2**63:
@@ -125,10 +190,13 @@ async def dbstatus(message: Message, command: CommandObject):
         return
     info = await tx(storage.stats)
     row = await tx(storage.check_account,int(raw))
-    backend = "PostgreSQL / upgrader" if storage.is_pg(DATABASE) else "SQLite / локально"
+    backend = f"PostgreSQL / {storage.schema_name()}" if storage.is_pg(DATABASE) else "SQLite / локально"
     text = (f"{backend} · пользователей {info['users']} · платежей {info['payments']}\n"
             f"ID {raw} · ")
     if row:
+        count = await tx(lambda db: len(json.loads(db.execute(
+            "SELECT inventory FROM users WHERE user_id=?", (int(raw),)).fetchone()[0])))
+        text += f"предметов {count} · "
         text += (f"баланс {row['stars']} ⭐ · пополнено {row['deposited_stars']} ⭐\n"
                  f"Записано платежей {row['charges']}, операций {row['actions']}")
     else:
@@ -139,32 +207,32 @@ async def dbstatus(message: Message, command: CommandObject):
 @dp.message(Command("admin"))
 async def cmd_admin(message: Message, state: FSMContext):
     user = message.from_user
-    if not is_admin_check(user.id, user.username or ""):
+    if not await permitted(message, "admin"):
         return
     await state.clear()
     await message.answer(
         f"👑 <b>Админ-панель UpgraderGift (@{ADMIN_USERNAME})</b>\n\nВыбери действие:",
         parse_mode="HTML",
-        reply_markup=admin_main_kb(),
+        reply_markup=admin_main_kb(is_admin_check(message.from_user.id)),
     )
 
 
 @dp.callback_query(F.data == "adm:menu")
 async def cb_admin_menu(call: CallbackQuery, state: FSMContext):
-    if not is_admin_check(call.from_user.id, call.from_user.username or ""):
+    if not await permitted(call, "admin"):
         return
     await state.clear()
     await call.message.edit_text(
         f"👑 <b>Админ-панель UpgraderGift (@{ADMIN_USERNAME})</b>\n\nВыбери действие:",
         parse_mode="HTML",
-        reply_markup=admin_main_kb(),
+        reply_markup=admin_main_kb(is_admin_check(call.from_user.id)),
     )
     await call.answer()
 
 
 @dp.callback_query(F.data == "adm:bal_user")
 async def cb_bal_user(call: CallbackQuery, state: FSMContext):
-    if not is_admin_check(call.from_user.id, call.from_user.username or ""):
+    if not await permitted(call, "admin"):
         return
     await state.set_state(AdminStates.waiting_bal_username)
     kb = InlineKeyboardBuilder()
@@ -181,7 +249,7 @@ async def cb_bal_user(call: CallbackQuery, state: FSMContext):
 
 @dp.message(F.text, AdminStates.waiting_bal_username)
 async def step_bal_username(message: Message, state: FSMContext):
-    if not is_admin_check(message.from_user.id, message.from_user.username or ""):
+    if not await permitted(message, "admin"):
         return
     raw = (message.text or "").strip().lstrip("@")
     if not raw:
@@ -191,7 +259,7 @@ async def step_bal_username(message: Message, state: FSMContext):
     row = await tx(storage.find_user, raw)
     if not row:
         await message.answer(
-            f"❌ Игрок <code>@{raw}</code> не найден в базе бота.\n"
+            f"❌ Игрок <code>@{escape(raw)}</code> не найден в базе бота.\n"
             "Пусть он сначала зайдёт в бота, и попробуй снова:",
             parse_mode="HTML",
         )
@@ -201,17 +269,17 @@ async def step_bal_username(message: Message, state: FSMContext):
     await state.clear()
 
     await message.answer(
-        f"💰 Игрок: <b>@{target_uname}</b> (ID: <code>{target_uid}</code>)\n"
+        f"💰 Игрок: <b>@{escape(target_uname)}</b> (ID: <code>{target_uid}</code>)\n"
         f"Текущий баланс: <b>{fmt_num(cur_stars)} ⭐️</b>\n\n"
         "Баланс доступен только для чтения.",
         parse_mode="HTML",
-        reply_markup=admin_main_kb(),
+        reply_markup=admin_main_kb(is_admin_check(message.from_user.id)),
     )
 
 
 @dp.callback_query(F.data == "adm:new_promo")
 async def cb_new_promo(call: CallbackQuery, state: FSMContext):
-    if not is_admin_check(call.from_user.id, call.from_user.username or ""):
+    if not await permitted(call, "owner"):
         return
     await state.set_state(AdminStates.waiting_promo_code)
     kb = InlineKeyboardBuilder()
@@ -226,7 +294,7 @@ async def cb_new_promo(call: CallbackQuery, state: FSMContext):
 
 @dp.message(F.text, AdminStates.waiting_promo_code)
 async def step_promo_code(message: Message, state: FSMContext):
-    if not is_admin_check(message.from_user.id, message.from_user.username or ""):
+    if not await permitted(message, "owner"):
         return
     code = (message.text or "").strip().upper().replace(" ", "")
     if not re.fullmatch(r"[A-ZА-ЯЁІЇЄ0-9_-]{1,64}", code):
@@ -265,7 +333,7 @@ def promo_uses_kb():
 
 @dp.callback_query(AdminStates.waiting_promo_reward, F.data.startswith("adm:preward:"))
 async def cb_promo_reward(call: CallbackQuery, state: FSMContext):
-    if not is_admin_check(call.from_user.id):
+    if not await permitted(call, "owner"):
         return
     reward = float(call.data.split(":")[-1])
     data = await state.get_data()
@@ -282,7 +350,7 @@ async def cb_promo_reward(call: CallbackQuery, state: FSMContext):
 
 @dp.message(F.text, AdminStates.waiting_promo_reward)
 async def msg_promo_reward(message: Message, state: FSMContext):
-    if not is_admin_check(message.from_user.id):
+    if not await permitted(message, "owner"):
         return
     try:
         reward = float((message.text or "").replace(",", ".").strip())
@@ -308,7 +376,7 @@ async def save_new_promo(code: str, reward: float, max_uses: int):
 
 @dp.callback_query(AdminStates.waiting_promo_uses, F.data.startswith("adm:puses:"))
 async def cb_promo_uses(call: CallbackQuery, state: FSMContext):
-    if not is_admin_check(call.from_user.id):
+    if not await permitted(call, "owner"):
         return
     max_uses = int(call.data.split(":")[-1])
     data = await state.get_data()
@@ -324,14 +392,14 @@ async def cb_promo_uses(call: CallbackQuery, state: FSMContext):
         f"⭐️ Награда: <b>{fmt_num(reward)} ⭐️</b>\n"
         f"👥 Лимит: <b>{uses_text}</b>",
         parse_mode="HTML",
-        reply_markup=admin_main_kb(),
+        reply_markup=admin_main_kb(is_admin_check(call.from_user.id)),
     )
     await call.answer()
 
 
 @dp.message(F.text, AdminStates.waiting_promo_uses)
 async def msg_promo_uses(message: Message, state: FSMContext):
-    if not is_admin_check(message.from_user.id):
+    if not await permitted(message, "owner"):
         return
     try:
         max_uses = int((message.text or "").strip())
@@ -353,13 +421,13 @@ async def msg_promo_uses(message: Message, state: FSMContext):
         f"⭐️ Награда: <b>{fmt_num(reward)} ⭐️</b>\n"
         f"👥 Лимит: <b>{uses_text}</b>",
         parse_mode="HTML",
-        reply_markup=admin_main_kb(),
+        reply_markup=admin_main_kb(is_admin_check(message.from_user.id)),
     )
 
 
 @dp.callback_query(F.data == "adm:list_promos")
 async def cb_list_promos(call: CallbackQuery):
-    if not is_admin_check(call.from_user.id, call.from_user.username or ""):
+    if not await permitted(call, "owner"):
         return
     rows = await tx(storage.list_promos)
     lines = ["📋 <b>Последние промокоды:</b>\n"]
@@ -376,7 +444,7 @@ async def cb_list_promos(call: CallbackQuery):
 
 @dp.message(Command("pending"))
 async def pending(message: Message):
-    if not is_admin_check(message.from_user.id) or message.chat.type != "private":
+    if not await permitted(message, "admin"):
         return
     rows = await tx(lambda db: db.execute(
         "SELECT uid,key,item FROM withdrawals WHERE status='pending' ORDER BY created LIMIT 20").fetchall())
@@ -386,7 +454,7 @@ async def pending(message: Message):
 
 @dp.message(Command("resolve"))
 async def resolve(message: Message, command: CommandObject):
-    if not is_admin_check(message.from_user.id) or message.chat.type != "private":
+    if not await permitted(message, "owner"):
         return
     try:
         uid, key, status = (command.args or "").split()
@@ -401,9 +469,9 @@ async def resolve(message: Message, command: CommandObject):
 
 @dp.pre_checkout_query()
 async def pre_checkout(query: PreCheckoutQuery):
-    ok = os.getenv("PAYMENTS_ENABLED") == "1" and bank.configured(os.getenv("BANK_HOLD_STARS"))
+    ok = payments_ready() and allowed(query.from_user.id)
     ok = ok and game.valid_invoice(
-        query.from_user.id, query.invoice_payload, query.currency, query.total_amount)
+        query.from_user.id, query.invoice_payload, query.currency, query.total_amount, INVOICE_PREFIX)
     if ok:
         try:
             await asyncio.wait_for(tx(bank.reserve_checkout, query.id, query.from_user.id, query.total_amount), timeout=4)
@@ -419,7 +487,7 @@ async def success_pay(message: Message):
     uid = message.from_user.id
     try:
         added = await tx(game.credit,uid,payment.telegram_payment_charge_id,payment.invoice_payload,
-                         payment.currency,payment.total_amount)
+                         payment.currency,payment.total_amount,INVOICE_PREFIX)
     except Exception:
         logging.exception("Payment requires reconciliation uid=%s charge=%s",uid,payment.telegram_payment_charge_id)
         if ADMIN_CHAT_ID:
@@ -523,6 +591,9 @@ def history(db, uid):
 
 def snapshot(db,uid,username):
     result = game.account(db,uid,username)
+    result["is_owner"] = is_admin_check(uid) and roles.role(db,uid) == "owner"
+    if MODE != "legacy":
+        result["available_regular"] = sorted(regular)
     reserved = {r[0] for r in db.execute("SELECT serial FROM stock")}
     result["available_nft"] = sorted({entry["id"] for serial,entry in stock.items() if serial not in reserved})
     return result
@@ -534,6 +605,8 @@ async def api_handler(request):
     except (KeyError,TypeError,ValueError,AttributeError,IndexError):
         return web.json_response({"ok":False,"error":"Перезапустите Mini App"},status=401)
     uid = user["id"]
+    if not allowed(uid):
+        return web.json_response({"ok":False,"error":"Закрытая проверка"},status=403)
     kind = request.path.split("/")[-1]
     try:
         if kind == "state":
@@ -541,14 +614,19 @@ async def api_handler(request):
         elif kind == "history":
             result = await tx(history,uid)
         elif kind == "invoice":
-            if os.getenv("PAYMENTS_ENABLED") != "1" or not bank.configured(os.getenv("BANK_HOLD_STARS")):
+            if not payments_ready():
                 raise game.Reject("Пополнения временно отключены на время сверки платежей")
             raw = request.query.get("amount","")
             if not re.fullmatch("[0-9]{1,6}",raw) or not 1 <= int(raw) <= 100000:
                 raise game.Reject("Сумма должна быть от 1 до 100000 ⭐")
             amount = int(raw)
+            if MODE != "legacy":
+                funds = await bank.read_balance(bot, tx)
+                report = await tx(bank.report, funds, bank_hold())
+                if report["free"] < 0:
+                    raise game.Reject("Пополнения приостановлены до сверки банка")
             link = await bot.create_invoice_link(title=f"Пополнение UpgraderGift: {amount} ⭐",
-                description=f"Зачисление {amount} Stars",payload=f"upg:{uid}:{amount}",
+                description=f"Зачисление {amount} Stars",payload=f"{INVOICE_PREFIX}:{uid}:{amount}",
                 provider_token="",currency="XTR",prices=[LabeledPrice(label="Stars",amount=amount)])
             result = dict(link=link)
         else:
@@ -572,7 +650,7 @@ async def api_handler(request):
                 except game.Reject:
                     pass  # Only a previously committed result can be returned without a balance.
             result = await tx(bank.execute, uid, kind, body, key, stock, regular,
-                              balance, os.getenv("BANK_HOLD_STARS"))
+                              balance, bank_hold())
             if "_send" in result:
                 result = await deliver(uid,key,result)
     except game.Reject as exc:
@@ -620,9 +698,19 @@ async def maintenance():
 
 
 async def main():
-    info = await asyncio.to_thread(storage.initialize,DATABASE)
+    global OPENING
+    if MODE == "legacy":
+        info = await asyncio.to_thread(storage.initialize,DATABASE)
+        if ADMIN_CHAT_ID:
+            await tx(roles.bootstrap, ADMIN_CHAT_ID)
+    else:
+        if ADMIN_CHAT_ID <= 0:
+            raise RuntimeError("Set ADMIN_ID before starting a live bank")
+        total = await bank.current_total(bot)
+        info = await asyncio.to_thread(storage.initialize_live, DATABASE, bot.id, total)
+        OPENING = info["opening"]
     logging.info("Database ready: %s users=%s payments=%s pending=%s",
-                 "PostgreSQL (upgrader)" if storage.is_pg(DATABASE) else "local SQLite",
+                 f"PostgreSQL ({storage.schema_name()})" if storage.is_pg(DATABASE) else "local SQLite",
                  info["users"],info["payments"],info["pending"])
     await refresh_gifts()
     runner = web.AppRunner(application())
