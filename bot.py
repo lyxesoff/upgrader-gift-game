@@ -28,7 +28,6 @@ WEBAPP_URL = "https://upgrader-gift-game.onrender.com"
 ADMIN_USERNAME = "huylop"
 DB_PATH = "upgrader.db"
 
-# Опциональная авто-сохранёнка базы в репозиторий GitHub (если задать в Render Env)
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
 GITHUB_REPO = os.getenv("GITHUB_REPO", "lyxesoff/upgrader-gift-game").strip()
 GITHUB_BRANCH = os.getenv("GITHUB_BRANCH", "main").strip()
@@ -37,16 +36,16 @@ GITHUB_DB_PATH = os.getenv("GITHUB_DB_PATH", "backups/upgrader.db").strip()
 WITHDRAW_MIN_REFERRALS = 4
 WITHDRAW_MIN_DEPOSIT = 25.0
 REF_SPIN_BONUS_STARS = 15.0
+EXTRA_CASE_REWARD_STARS = 10.0
 
 logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
 ADMIN_CHAT_ID = int(os.getenv("ADMIN_ID", "0"))
 
-# Обычные подарки Telegram: star_count -> список gift_id
 REGULAR_GIFTS_BY_STARS: dict[int, list[str]] = {}
 
-LIFETIME_CASE_REWARDS = [
+FREE_CASE_REWARDS = [
     {"type": "stars", "stars": 5, "label": "+5 ⭐️", "name": "5 ЗВЁЗД", "price": 5, "isNft": False, "emoji": "⭐️", "img": "", "weight": 35},
     {"type": "stars", "stars": 10, "label": "+10 ⭐️", "name": "10 ЗВЁЗД", "price": 10, "isNft": False, "emoji": "🌟", "img": "", "weight": 30},
     {"type": "gift", "stars": 0, "label": "МИШКА 15 ⭐️", "id": "bear_15", "name": "МИШКА", "price": 15, "isNft": False, "emoji": "🧸", "img": "", "weight": 18},
@@ -127,9 +126,6 @@ async def sync_db_to_github():
             async with session.put(url, headers=headers, json=payload) as put_resp:
                 if put_resp.status in (200, 201):
                     logging.info("База данных синхронизирована с репозиторием GitHub.")
-                else:
-                    txt = await put_resp.text()
-                    logging.warning(f"Не удалось синхронизировать с GitHub ({put_resp.status}): {txt}")
     except Exception as e:
         logging.warning(f"Ошибка при синхронизации с GitHub: {e}")
 
@@ -147,7 +143,6 @@ async def refresh_telegram_gifts():
             by_stars.setdefault(stars, []).append(g.id)
         REGULAR_GIFTS_BY_STARS.clear()
         REGULAR_GIFTS_BY_STARS.update(by_stars)
-        logging.info(f"Загружены обычные подарки по ценам: { {k: len(v) for k, v in REGULAR_GIFTS_BY_STARS.items()} }")
     except Exception as e:
         logging.error(f"Ошибка загрузки подарков Telegram API: {e}")
 
@@ -177,7 +172,8 @@ async def init_db():
                 referrals_count INTEGER NOT NULL DEFAULT 0,
                 last_daily_spin INTEGER NOT NULL DEFAULT 0,
                 rig_mode TEXT NOT NULL DEFAULT 'normal',
-                lifetime_case_spun INTEGER NOT NULL DEFAULT 0
+                free_case_credits INTEGER NOT NULL DEFAULT 1,
+                dop_progress INTEGER NOT NULL DEFAULT 0
             )
             """
         )
@@ -209,7 +205,8 @@ async def init_db():
             "ALTER TABLE users ADD COLUMN referrals_count INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE users ADD COLUMN last_daily_spin INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE users ADD COLUMN rig_mode TEXT NOT NULL DEFAULT 'normal'",
-            "ALTER TABLE users ADD COLUMN lifetime_case_spun INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN free_case_credits INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE users ADD COLUMN dop_progress INTEGER NOT NULL DEFAULT 0",
         ]:
             try:
                 await db.execute(col_sql)
@@ -230,7 +227,8 @@ async def get_user_data(user_id: int, username: str = "", ref_id: int | None = N
         cur = await db.execute(
             """
             SELECT stars, inventory, referrals_count, last_daily_spin, rig_mode,
-                   username, deposited_stars, referrer_id, ref_counted, lifetime_case_spun
+                   username, deposited_stars, referrer_id, ref_counted,
+                   free_case_credits, dop_progress
             FROM users WHERE user_id = ?
             """,
             (user_id,),
@@ -242,16 +240,29 @@ async def get_user_data(user_id: int, username: str = "", ref_id: int | None = N
                 ref_cur = await db.execute("SELECT 1 FROM users WHERE user_id = ?", (valid_ref,))
                 if not await ref_cur.fetchone():
                     valid_ref = None
+
+            start_credits = 2 if valid_ref else 1
             await db.execute(
                 """
                 INSERT INTO users (
                     user_id, username, stars, deposited_stars, inventory,
-                    referrer_id, ref_counted, referrals_count, last_daily_spin, rig_mode, lifetime_case_spun
+                    referrer_id, ref_counted, referrals_count, last_daily_spin, rig_mode,
+                    free_case_credits, dop_progress
                 )
-                VALUES (?, ?, 0, 0, '[]', ?, 0, 0, 0, 'normal', 0)
+                VALUES (?, ?, 0, 0, '[]', ?, 0, 0, 0, 'normal', ?, 25)
                 """,
-                (user_id, clean_uname, valid_ref),
+                (user_id, clean_uname, valid_ref, start_credits),
             )
+            if valid_ref:
+                await db.execute(
+                    """
+                    UPDATE users
+                    SET free_case_credits = free_case_credits + 1,
+                        dop_progress = MIN(100, dop_progress + 25)
+                    WHERE user_id = ?
+                    """,
+                    (valid_ref,),
+                )
             await db.commit()
             return {
                 "is_new": True,
@@ -262,7 +273,8 @@ async def get_user_data(user_id: int, username: str = "", ref_id: int | None = N
                 "ref_pending_spin": bool(valid_ref),
                 "daily_cd": 0,
                 "rig_mode": "normal",
-                "lifetime_case_spun": False,
+                "free_case_credits": start_credits,
+                "dop_progress": 25,
             }
 
         if clean_uname and clean_uname != (row[5] or ""):
@@ -277,7 +289,9 @@ async def get_user_data(user_id: int, username: str = "", ref_id: int | None = N
         daily_cd = max(0, 86400 - (now - int(row[3] or 0)))
         has_referrer = row[7] is not None
         ref_counted = int(row[8] or 0) == 1
-        lifetime_spun = int(row[9] or 0) == 1
+        credits = max(0, int(row[9] if row[9] is not None else 1))
+        dop_prog = max(0, min(100, int(row[10] if row[10] is not None else 0)))
+
         return {
             "is_new": False,
             "stars": round(float(row[0]), 2),
@@ -287,7 +301,8 @@ async def get_user_data(user_id: int, username: str = "", ref_id: int | None = N
             "rig_mode": row[4] or "normal",
             "deposited_stars": round(float(row[6] or 0), 2),
             "ref_pending_spin": bool(has_referrer and not ref_counted),
-            "lifetime_case_spun": lifetime_spun,
+            "free_case_credits": credits,
+            "dop_progress": dop_prog,
         }
 
 
@@ -326,7 +341,7 @@ async def cmd_start(message: Message, command: CommandObject):
     await message.answer(
         "⚡ <b>UpgraderGift — Апгрейдер Подарков!</b>\n\n"
         "• Покупай подарки в магазине и улучшай их\n"
-        "• Открой <b>бесплатный кейс (1 раз за всё время)</b>\n"
+        "• Бесплатный кейс открывается после промокода или реф. ссылки\n"
         "• Активируй промокоды и крути ежедневный барабан в Профиле",
         parse_mode="HTML",
         reply_markup=kb.as_markup(),
@@ -800,7 +815,8 @@ async def success_pay(message: Message):
                 """
                 UPDATE users
                 SET stars = ROUND(stars + ?, 2),
-                    deposited_stars = ROUND(deposited_stars + ?, 2)
+                    deposited_stars = ROUND(deposited_stars + ?, 2),
+                    dop_progress = MIN(100, dop_progress + 25)
                 WHERE user_id = ?
                 """,
                 (amount, amount, user_id),
@@ -839,7 +855,7 @@ APP_HTML = """<!DOCTYPE html>
       linear-gradient(180deg, #0b0e14 0%, #101520 55%, #090c12 100%);
     background-attachment: fixed;
     color: #f1f5f9;
-    padding: 12px 12px 32px;
+    padding: 12px 12px 36px;
     overflow-x: hidden;
   }
 
@@ -1270,6 +1286,74 @@ APP_HTML = """<!DOCTYPE html>
     cursor: pointer;
   }
 
+  /* Зелёная полоска допа внизу */
+  .dop-bar-card {
+    background: rgba(18, 23, 35, 0.94);
+    border: 1px solid rgba(163, 230, 53, 0.25);
+    border-radius: 16px;
+    padding: 12px;
+    margin-top: 4px;
+  }
+  .dop-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 7px;
+  }
+  .dop-title {
+    font-size: 12px;
+    font-weight: 900;
+    color: #ecfccb;
+  }
+  .dop-pct {
+    font-size: 12px;
+    font-weight: 900;
+    color: #a3e635;
+  }
+  .dop-track {
+    width: 100%;
+    height: 14px;
+    background: #0c1018;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 999px;
+    overflow: hidden;
+    padding: 2px;
+  }
+  .dop-fill {
+    height: 100%;
+    width: 0%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #65a30d 0%, #22c55e 60%, #a3e635 100%);
+    box-shadow: 0 0 12px rgba(34, 197, 94, 0.55);
+    transition: width 0.35s ease;
+  }
+  .dop-footer {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    margin-top: 8px;
+    font-size: 10px;
+    color: #94a3b8;
+    font-weight: 700;
+  }
+  .dop-claim-btn {
+    border: none;
+    border-radius: 9px;
+    padding: 6px 10px;
+    background: linear-gradient(135deg, #22c55e, #16a34a);
+    color: #fff;
+    font-size: 10px;
+    font-weight: 900;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .dop-claim-btn:disabled {
+    background: #1b212e;
+    color: #64748b;
+    cursor: not-allowed;
+  }
+
   .prof-header-card {
     display: flex;
     align-items: center;
@@ -1613,16 +1697,15 @@ APP_HTML = """<!DOCTYPE html>
 
     <button class="btn-upgrade" id="upgBtn" onclick="runUpgrade()" disabled>⚡ ВЫБЕРИ ПРЕДМЕТ И ЦЕЛЬ</button>
 
-    <div class="panel">
+    <div class="panel" id="freeCasePanel">
       <div style="display:flex;justify-content:space-between;align-items:center;">
         <span style="font-size:13px;font-weight:900;">🎁 БЕСПЛАТНЫЙ КЕЙС</span>
-        <span style="font-size:10px;font-weight:900;color:#a3e635;" id="lifetimeStatusBadge">1 РАЗ В ЖИЗНИ</span>
+        <span style="font-size:10px;font-weight:900;color:#a3e635;" id="freeCaseCreditsBadge">ДОСТУПНО: 1</span>
       </div>
       <div style="font-size:11px;color:#94a3b8;margin-top:3px;">
-        Открывается только <b>один раз за всю жизнь</b> на аккаунт — выпадают звёзды или подарок!
+        После открытия пропадает. Повторить можно только после активации промокода или по реф. ссылке.
       </div>
-      <div style="margin-top:8px;text-align:center;font-size:12px;font-weight:900;color:#fbbf24;min-height:18px;" id="lifetimeResultBox"></div>
-      <button class="btn-upgrade" id="lifetimeCaseBtn" style="margin-top:8px;margin-bottom:0;" onclick="openLifetimeCase()">🎁 ОТКРЫТЬ БЕСПЛАТНЫЙ КЕЙС</button>
+      <button class="btn-upgrade" id="freeCaseBtn" style="margin-top:8px;margin-bottom:0;" onclick="openFreeCase()">🎁 ОТКРЫТЬ БЕСПЛАТНЫЙ КЕЙС</button>
     </div>
 
     <div class="tabs-bar">
@@ -1639,6 +1722,20 @@ APP_HTML = """<!DOCTYPE html>
 
     <div class="panel">
       <div class="gifts-grid" id="mainGrid"></div>
+    </div>
+
+    <div class="dop-bar-card">
+      <div class="dop-header">
+        <span class="dop-title">🟢 ПОЛОСКА ДОПА (БОНУС +10 ⭐️)</span>
+        <span class="dop-pct" id="dopPctText">0%</span>
+      </div>
+      <div class="dop-track">
+        <div class="dop-fill" id="dopFillBar"></div>
+      </div>
+      <div class="dop-footer">
+        <span id="dopInfoText">Растёт за промокоды, рефералов и пополнения</span>
+        <button class="dop-claim-btn" id="dopClaimBtn" onclick="claimDopBonus()" disabled>ЗАБРАТЬ +10 ⭐️</button>
+      </div>
     </div>
   </div>
 
@@ -1670,13 +1767,13 @@ APP_HTML = """<!DOCTYPE html>
         📤 <b>Для вывода подарка нужно:</b> пригласить <b>4 друзей</b> (с прокрученным фри-спином) и пополнить баланс на <b>25 ⭐️</b>.
       </div>
 
-      <div style="font-size:11px;font-weight:900;color:#cbd5e1;margin-top:4px;">🎟 ВВЕСТИ ПРОМОКОД НА ЗВЁЗДЫ:</div>
+      <div style="font-size:11px;font-weight:900;color:#cbd5e1;margin-top:4px;">🎟 ВВЕСТИ ПРОМОКОД (+ЗВЁЗДЫ И +1 БЕСПЛАТНЫЙ КЕЙС):</div>
       <div class="promo-row">
         <input type="text" class="clean-input" id="promoCodeInput" placeholder="Например: WINTER15">
         <button class="promo-btn" onclick="activatePromo()">АКТИВИРОВАТЬ</button>
       </div>
 
-      <div style="font-size:11px;font-weight:900;color:#cbd5e1;margin-top:12px;">РЕФЕРАЛЬНАЯ ССЫЛКА (ЗАСЧИТЫВАЕТСЯ ПОСЛЕ ФРИ-СПИНА):</div>
+      <div style="font-size:11px;font-weight:900;color:#cbd5e1;margin-top:12px;">РЕФЕРАЛЬНАЯ ССЫЛКА (ДАЁТ +1 БЕСПЛАТНЫЙ КЕЙС):</div>
       <div class="ref-box">
         <div class="ref-link-text" id="refLinkText">https://t.me/UpgraderGiftGame_bot?start=ref_0</div>
         <div class="ref-btns">
@@ -1797,8 +1894,9 @@ let state = {
   inventory: [],
   referrals: 0,
   dailyCd: 0,
-  lifetimeCaseSpun: false,
-  lifetimeOpening: false,
+  freeCaseCredits: 1,
+  freeCaseOpening: false,
+  dopProgress: 0,
   selectedInvIdx: 0,
   selectedTargetId: "cake_50",
   activePresetKey: null,
@@ -1863,7 +1961,8 @@ function saveLocalBackup() {
       stars: state.stars,
       depositedStars: state.depositedStars,
       inventory: state.inventory,
-      lifetimeCaseSpun: state.lifetimeCaseSpun
+      freeCaseCredits: state.freeCaseCredits,
+      dopProgress: state.dopProgress
     }));
   } catch (e) {}
 }
@@ -1889,13 +1988,15 @@ async function loadState() {
       state.stars = backup.stars || 0;
       state.depositedStars = backup.depositedStars || 0;
       state.inventory = backup.inventory || [];
-      state.lifetimeCaseSpun = !!backup.lifetimeCaseSpun;
+      state.freeCaseCredits = typeof backup.freeCaseCredits === "number" ? backup.freeCaseCredits : 1;
+      state.dopProgress = typeof backup.dopProgress === "number" ? backup.dopProgress : 0;
       await saveState();
     } else {
       state.stars = d.stars || 0;
       state.depositedStars = d.deposited_stars || 0;
       state.inventory = d.inventory || [];
-      state.lifetimeCaseSpun = !!d.lifetime_case_spun;
+      state.freeCaseCredits = typeof d.free_case_credits === "number" ? d.free_case_credits : 0;
+      state.dopProgress = typeof d.dop_progress === "number" ? d.dop_progress : 0;
       saveLocalBackup();
     }
 
@@ -1910,7 +2011,8 @@ async function loadState() {
       state.stars = backup.stars || 0;
       state.depositedStars = backup.depositedStars || 0;
       state.inventory = backup.inventory || [];
-      state.lifetimeCaseSpun = !!backup.lifetimeCaseSpun;
+      state.freeCaseCredits = typeof backup.freeCaseCredits === "number" ? backup.freeCaseCredits : 0;
+      state.dopProgress = typeof backup.dopProgress === "number" ? backup.dopProgress : 0;
     }
     refreshAll();
   }
@@ -1927,56 +2029,62 @@ async function saveState(dailyUsed = false, addedDeposit = 0) {
         stars: state.stars,
         inventory: state.inventory,
         daily_used: dailyUsed,
-        added_deposit: addedDeposit
+        added_deposit: addedDeposit,
+        dop_progress: state.dopProgress
       })
     });
     const d = await res.json();
     if (typeof d.referrals === "number") state.referrals = d.referrals;
     if (typeof d.deposited_stars === "number") state.depositedStars = d.deposited_stars;
     if (typeof d.stars === "number") state.stars = d.stars;
-    if (typeof d.lifetime_case_spun === "boolean") state.lifetimeCaseSpun = d.lifetime_case_spun;
+    if (typeof d.free_case_credits === "number") state.freeCaseCredits = d.free_case_credits;
+    if (typeof d.dop_progress === "number") state.dopProgress = d.dop_progress;
     saveLocalBackup();
     updateSlotsAndWheel();
   } catch (e) {}
 }
 
-function updateLifetimeCaseUI() {
-  const btn = document.getElementById("lifetimeCaseBtn");
-  const badge = document.getElementById("lifetimeStatusBadge");
-  if (!btn || !badge) return;
-  if (state.lifetimeOpening) {
+function updateFreeCaseUI() {
+  const panel = document.getElementById("freeCasePanel");
+  const badge = document.getElementById("freeCaseCreditsBadge");
+  const btn = document.getElementById("freeCaseBtn");
+  if (!panel || !badge || !btn) return;
+
+  if (state.freeCaseCredits <= 0 && !state.freeCaseOpening) {
+    panel.style.display = "none";
+    return;
+  }
+
+  panel.style.display = "block";
+  badge.innerText = `ДОСТУПНО: ${state.freeCaseCredits}`;
+  if (state.freeCaseOpening) {
     btn.disabled = true;
-    btn.innerText = "🎁 ОТКРЫВАЕМ КЕЙС...";
-    badge.innerText = "ОТКРЫТИЕ...";
-  } else if (state.lifetimeCaseSpun) {
-    btn.disabled = true;
-    btn.innerText = "✅ УЖЕ ОТКРЫТ (1 РАЗ В ЖИЗНИ)";
-    badge.innerText = "ИСПОЛЬЗОВАН";
-    badge.style.color = "#94a3b8";
+    btn.innerText = "🎁 ОТКРЫВАЕМ...";
   } else {
     btn.disabled = false;
     btn.innerText = "🎁 ОТКРЫТЬ БЕСПЛАТНЫЙ КЕЙС";
-    badge.innerText = "1 РАЗ В ЖИЗНИ";
-    badge.style.color = "#a3e635";
   }
 }
 
-async function openLifetimeCase() {
-  if (state.lifetimeOpening || state.lifetimeCaseSpun || state.spinning || state.upgradingLock) return;
-  state.lifetimeOpening = true;
-  updateLifetimeCaseUI();
+async function openFreeCase() {
+  if (state.freeCaseOpening || state.freeCaseCredits <= 0 || state.spinning || state.upgradingLock) return;
+  state.freeCaseOpening = true;
+  updateFreeCaseUI();
 
   try {
-    const res = await fetch("/api/lifetime-case", {
+    const res = await fetch("/api/free-case", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ user_id: tgUser.id })
     });
     const d = await res.json();
-    state.lifetimeCaseSpun = true;
+
+    if (typeof d.free_case_credits === "number") {
+      state.freeCaseCredits = d.free_case_credits;
+    }
 
     if (!d.ok) {
-      notify(d.error || "Бесплатный кейс уже был открыт");
+      notify(d.error || "Нет доступных бесплатных кейсов");
       refreshAll();
       return;
     }
@@ -1987,18 +2095,58 @@ async function openLifetimeCase() {
       state.selectedInvIdx = 0;
       autoFixTargetIfNeeded();
     }
-    saveLocalBackup();
+    if (typeof d.dop_progress === "number") {
+      state.dopProgress = d.dop_progress;
+    }
 
-    const resBox = document.getElementById("lifetimeResultBox");
-    const msg = d.reward_text || "Приз получен!";
-    if (resBox) resBox.innerText = `🎉 Выпало: ${msg}`;
-    notify(`🎁 Бесплатный кейс открыт! Выпало: ${msg}`);
+    saveLocalBackup();
+    notify(`🎁 Выпало: ${d.reward_text || "Приз"}! Кейс исчез до нового промо или рефа.`);
     refreshAll();
   } catch (e) {
     notify("Ошибка при открытии кейса");
   } finally {
-    state.lifetimeOpening = false;
-    updateLifetimeCaseUI();
+    state.freeCaseOpening = false;
+    updateFreeCaseUI();
+  }
+}
+
+function updateDopBarUI() {
+  const prog = Math.max(0, Math.min(100, Number(state.dopProgress || 0)));
+  const pctEl = document.getElementById("dopPctText");
+  const fillEl = document.getElementById("dopFillBar");
+  const claimBtn = document.getElementById("dopClaimBtn");
+  const infoEl = document.getElementById("dopInfoText");
+
+  if (pctEl) pctEl.innerText = `${prog}%`;
+  if (fillEl) fillEl.style.width = `${prog}%`;
+  if (claimBtn) claimBtn.disabled = prog < 100;
+  if (infoEl) {
+    infoEl.innerText = prog >= 100
+      ? "Шкала заполнена! Забери бонус +10 ⭐️"
+      : "Растёт за промокоды, рефералов и пополнения";
+  }
+}
+
+async function claimDopBonus() {
+  if (state.dopProgress < 100) return;
+  try {
+    const res = await fetch("/api/dop-claim", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: tgUser.id })
+    });
+    const d = await res.json();
+    if (d.ok) {
+      state.stars = d.stars;
+      state.dopProgress = d.dop_progress;
+      saveLocalBackup();
+      refreshAll();
+      notify("🟢 Доп-бонус +10 ⭐️ получен!");
+    } else {
+      notify(d.error || "Шкала допа ещё не заполнена");
+    }
+  } catch (e) {
+    notify("Ошибка получения доп-бонуса");
   }
 }
 
@@ -2183,10 +2331,12 @@ async function activatePromo() {
     const d = await res.json();
     if (d.ok) {
       state.stars = d.stars;
+      if (typeof d.free_case_credits === "number") state.freeCaseCredits = d.free_case_credits;
+      if (typeof d.dop_progress === "number") state.dopProgress = d.dop_progress;
       input.value = "";
       saveLocalBackup();
       refreshAll();
-      notify(`🎉 Промокод активирован! +${d.reward} ⭐️`);
+      notify(`🎉 Промокод активирован! +${d.reward} ⭐️ и +1 бесплатный кейс!`);
     } else {
       notify(d.error || "Ошибка промокода");
     }
@@ -2263,7 +2413,8 @@ function updateSlotsAndWheel() {
   document.getElementById("invBadge").innerText = state.inventory.length;
   document.getElementById("profInvCount").innerText = state.inventory.length;
   updateWithdrawBanner();
-  updateLifetimeCaseUI();
+  updateFreeCaseUI();
+  updateDopBarUI();
   applyActivePresetToTarget();
 
   const dailyBtn = document.getElementById("dailySpinBtn");
@@ -2711,6 +2862,7 @@ function spinDailyBonus() {
   setTimeout(() => {
     state.dailySpinning = false;
     state.stars = Math.round((state.stars + wonStars) * 100) / 100;
+    state.dopProgress = Math.min(100, (state.dopProgress || 0) + 15);
     refreshAll();
     saveState(true, 0);
     notify(`🎉 Выпало +${wonStars} ⭐️ в ежедневном барабане!`);
@@ -2727,6 +2879,7 @@ async function buyStars(amount) {
         if (status === "paid") {
           state.stars += amount;
           state.depositedStars += amount;
+          state.dopProgress = Math.min(100, (state.dopProgress || 0) + 25);
           refreshAll();
           saveState(false, amount);
           notify(`✅ Баланс пополнен на +${amount} ⭐️!`);
@@ -2766,6 +2919,7 @@ async def api_set_state(request):
     inv = json.dumps(body.get("inventory", []))
     daily_used = bool(body.get("daily_used", False))
     added_deposit = max(0.0, float(body.get("added_deposit", 0) or 0))
+    dop_prog = max(0, min(100, int(body.get("dop_progress", 0) or 0)))
 
     await get_user_data(uid)
     async with aiosqlite.connect(DB_PATH) as db:
@@ -2774,10 +2928,11 @@ async def api_set_state(request):
             UPDATE users
             SET stars = ?,
                 inventory = ?,
-                deposited_stars = ROUND(deposited_stars + ?, 2)
+                deposited_stars = ROUND(deposited_stars + ?, 2),
+                dop_progress = MAX(dop_progress, ?)
             WHERE user_id = ?
             """,
-            (round(stars, 2), inv, round(added_deposit, 2), uid),
+            (round(stars, 2), inv, round(added_deposit, 2), dop_prog, uid),
         )
         if daily_used:
             now_ts = int(time.time())
@@ -2794,7 +2949,9 @@ async def api_set_state(request):
                     """
                     UPDATE users
                     SET referrals_count = referrals_count + 1,
-                        stars = ROUND(stars + ?, 2)
+                        stars = ROUND(stars + ?, 2),
+                        free_case_credits = free_case_credits + 1,
+                        dop_progress = MIN(100, dop_progress + 25)
                     WHERE user_id = ?
                     """,
                     (REF_SPIN_BONUS_STARS, ref_uid),
@@ -2808,44 +2965,46 @@ async def api_set_state(request):
         "stars": updated["stars"],
         "deposited_stars": updated["deposited_stars"],
         "referrals": updated["referrals"],
-        "lifetime_case_spun": updated["lifetime_case_spun"],
+        "free_case_credits": updated["free_case_credits"],
+        "dop_progress": updated["dop_progress"],
     })
 
 
-async def api_lifetime_case(request):
+async def api_free_case(request):
     body = await request.json()
     uid = int(body.get("user_id", 0))
     if uid <= 0:
         return web.json_response({"ok": False, "error": "Некорректный пользователь"})
 
     data = await get_user_data(uid)
-    if data["lifetime_case_spun"]:
+    credits = int(data["free_case_credits"])
+    if credits <= 0:
         return web.json_response({
             "ok": False,
-            "error": "Бесплатный кейс можно открыть только 1 раз в жизни!",
-            "lifetime_case_spun": True,
+            "error": "Бесплатный кейс недоступен. Активируй промокод или пригласи друга по реф. ссылке!",
+            "free_case_credits": 0,
         })
 
-    weights = [item["weight"] for item in LIFETIME_CASE_REWARDS]
-    chosen = random.choices(LIFETIME_CASE_REWARDS, weights=weights, k=1)[0]
+    weights = [item["weight"] for item in FREE_CASE_REWARDS]
+    chosen = random.choices(FREE_CASE_REWARDS, weights=weights, k=1)[0]
 
     new_stars = round(float(data["stars"]), 2)
     inv = list(data["inventory"])
     reward_text = chosen["label"]
+    new_credits = max(0, credits - 1)
+    new_dop = min(100, int(data["dop_progress"]) + 10)
 
     if chosen["type"] == "stars":
-        add_s = float(chosen["stars"])
-        new_stars = round(new_stars + add_s, 2)
+        new_stars = round(new_stars + float(chosen["stars"]), 2)
     else:
-        gift_obj = {
+        inv.insert(0, {
             "id": chosen["id"],
             "name": chosen["name"],
             "price": chosen["price"],
             "isNft": bool(chosen.get("isNft", False)),
             "emoji": chosen.get("emoji", "🎁"),
             "img": chosen.get("img", ""),
-        }
-        inv.insert(0, gift_obj)
+        })
 
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
@@ -2853,10 +3012,11 @@ async def api_lifetime_case(request):
             UPDATE users
             SET stars = ?,
                 inventory = ?,
-                lifetime_case_spun = 1
+                free_case_credits = ?,
+                dop_progress = ?
             WHERE user_id = ?
             """,
-            (new_stars, json.dumps(inv), uid),
+            (new_stars, json.dumps(inv), new_credits, new_dop, uid),
         )
         await db.commit()
 
@@ -2865,8 +3025,35 @@ async def api_lifetime_case(request):
         "ok": True,
         "stars": new_stars,
         "inventory": inv,
-        "lifetime_case_spun": True,
+        "free_case_credits": new_credits,
+        "dop_progress": new_dop,
         "reward_text": reward_text,
+    })
+
+
+async def api_dop_claim(request):
+    body = await request.json()
+    uid = int(body.get("user_id", 0))
+    if uid <= 0:
+        return web.json_response({"ok": False, "error": "Некорректный пользователь"})
+
+    data = await get_user_data(uid)
+    if int(data["dop_progress"]) < 100:
+        return web.json_response({"ok": False, "error": "Полоска допа ещё не заполнена до 100%"})
+
+    new_stars = round(float(data["stars"]) + EXTRA_CASE_REWARD_STARS, 2)
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE users SET stars = ?, dop_progress = 0 WHERE user_id = ?",
+            (new_stars, uid),
+        )
+        await db.commit()
+
+    asyncio.create_task(sync_db_to_github())
+    return web.json_response({
+        "ok": True,
+        "stars": new_stars,
+        "dop_progress": 0,
     })
 
 
@@ -2947,14 +3134,27 @@ async def api_promo(request):
 
         await db.execute("INSERT INTO promo_activations (user_id, code) VALUES (?, ?)", (uid, code))
         await db.execute("UPDATE promocodes SET used_count = used_count + 1 WHERE code = ?", (code,))
-        await db.execute("UPDATE users SET stars = ROUND(stars + ?, 2) WHERE user_id = ?", (reward, uid))
+        await db.execute(
+            """
+            UPDATE users
+            SET stars = ROUND(stars + ?, 2),
+                free_case_credits = free_case_credits + 1,
+                dop_progress = MIN(100, dop_progress + 20)
+            WHERE user_id = ?
+            """,
+            (reward, uid),
+        )
         await db.commit()
 
-        cur3 = await db.execute("SELECT stars FROM users WHERE user_id = ?", (uid,))
-        new_stars = round(float((await cur3.fetchone())[0]), 2)
-
     asyncio.create_task(sync_db_to_github())
-    return web.json_response({"ok": True, "reward": reward, "stars": new_stars})
+    updated = await get_user_data(uid)
+    return web.json_response({
+        "ok": True,
+        "reward": reward,
+        "stars": updated["stars"],
+        "free_case_credits": updated["free_case_credits"],
+        "dop_progress": updated["dop_progress"],
+    })
 
 
 async def api_withdraw(request):
@@ -3077,7 +3277,8 @@ async def start_web():
     app.router.add_get("/", handle_index)
     app.router.add_get("/api/state", api_get_state)
     app.router.add_post("/api/state", api_set_state)
-    app.router.add_post("/api/lifetime-case", api_lifetime_case)
+    app.router.add_post("/api/free-case", api_free_case)
+    app.router.add_post("/api/dop-claim", api_dop_claim)
     app.router.add_post("/api/upgrade", api_upgrade)
     app.router.add_post("/api/promo", api_promo)
     app.router.add_post("/api/withdraw", api_withdraw)
