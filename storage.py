@@ -1,4 +1,5 @@
 """Persistent PostgreSQL backend. SQLite remains available for local offline tests."""
+import atexit
 import os
 import logging
 import time
@@ -79,6 +80,14 @@ _pool = None
 _pool_target = None
 
 
+def close_pool():
+    global _pool, _pool_target
+    with _pool_lock:
+        pool, _pool, _pool_target = _pool, None, None
+    if pool is not None:
+        pool.close()
+
+
 def pool_for(target):
     from psycopg_pool import ConnectionPool
     global _pool, _pool_target
@@ -88,6 +97,7 @@ def pool_for(target):
                                    max_size=4, timeout=8, max_idle=90, open=True,
                                    check=ConnectionPool.check_connection)
             _pool_target = target
+            atexit.register(close_pool)
         if target != _pool_target:
             raise RuntimeError("Database target changed during runtime")
         return _pool
