@@ -6,6 +6,8 @@ import time
 import storage
 import bank
 import roles
+import polling_guard
+from aiogram.methods import GetUpdates
 from html import escape
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
@@ -49,6 +51,7 @@ regular, stock = {}, {}
 MODE = storage.mode()
 INVOICE_PREFIX = "upg" if MODE == "legacy" else "upg-live-v1"
 OPENING = None
+POLL_GUARD = None
 
 
 def bank_hold():
@@ -58,6 +61,8 @@ def bank_hold():
 
 
 def payments_ready():
+    if POLL_GUARD is not None and not POLL_GUARD.ready:
+        return False
     if os.getenv("PAYMENTS_ENABLED") != "1":
         return False
     if MODE == "legacy":
@@ -698,7 +703,7 @@ async def maintenance():
 
 
 async def main():
-    global OPENING
+    global OPENING, POLL_GUARD
     if MODE == "legacy":
         info = await asyncio.to_thread(storage.initialize,DATABASE)
         if ADMIN_CHAT_ID:
@@ -712,6 +717,10 @@ async def main():
     logging.info("Database ready: %s users=%s payments=%s pending=%s",
                  f"PostgreSQL ({storage.schema_name()})" if storage.is_pg(DATABASE) else "local SQLite",
                  info["users"],info["payments"],info["pending"])
+    if storage.is_pg(DATABASE):
+        await tx(polling_guard.setup)
+        POLL_GUARD = polling_guard.PollingGuard(tx, bot.id, GetUpdates)
+        bot.session.middleware.register(POLL_GUARD)
     await refresh_gifts()
     runner = web.AppRunner(application())
     await runner.setup()
@@ -719,11 +728,15 @@ async def main():
     await site.start()
     task = asyncio.create_task(maintenance())
     try:
+        if POLL_GUARD is not None:
+            await POLL_GUARD.wait()
         await bot.set_chat_menu_button(
             menu_button=MenuButtonWebApp(text="⚡ Upgrader",web_app=WebAppInfo(url=WEBAPP_URL)))
         await bot.delete_webhook(drop_pending_updates=False)
-        await dp.start_polling(bot)
+        await dp.start_polling(bot, polling_timeout=10)
     finally:
+        if POLL_GUARD is not None:
+            await POLL_GUARD.close()
         task.cancel()
         await asyncio.gather(task,return_exceptions=True)
         await runner.cleanup()

@@ -52,7 +52,7 @@ class API(unittest.TestCase):
         import logging
         import re
         import time
-        self.env = dict(roles=roles,MODE="legacy",OPENING=None,INVOICE_PREFIX="upg",bank=bank,UI_DIR=Path(__file__).resolve().parent,json=json, asyncio=SimpleNamespace(to_thread=inline), game=game, logging=logging, re=re, time=time,
+        self.env = dict(POLL_GUARD=None,roles=roles,MODE="legacy",OPENING=None,INVOICE_PREFIX="upg",bank=bank,UI_DIR=Path(__file__).resolve().parent,json=json, asyncio=SimpleNamespace(to_thread=inline), game=game, logging=logging, re=re, time=time,
                         bot=self.bot, DATABASE=self.db, storage=storage, os=SimpleNamespace(getenv={"BANK_HOLD_STARS":"0","PAYMENTS_ENABLED":"1"}.get), BOT_TOKEN="test", ADMIN_CHAT_ID=0,
                         BUSINESS_ID="test", MAX_FEE=5, ALLOWED_NFT={"PlushPepe-1"},
                         BOT_USERNAME="test", GIFT_IDS={}, stock={},regular={"heart_15":"heart"},
