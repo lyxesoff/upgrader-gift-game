@@ -920,8 +920,17 @@ APP_HTML = """<!DOCTYPE html>
   }
   .slot-card.active-left { border-color: rgba(56, 189, 248, 0.55); }
   .slot-card.active-right { border-color: rgba(34, 197, 94, 0.55); }
-  .slot-card img { width: 46px; height: 46px; object-fit: contain; margin-bottom: 4px; }
-  .slot-emoji { font-size: 38px; line-height: 1.1; margin-bottom: 4px; }
+
+  /* Без квадратного фона — чистый вырез подарка */
+  .cutout-img {
+    object-fit: contain;
+    background: transparent !important;
+    border-radius: 0 !important;
+    mix-blend-mode: normal;
+    filter: drop-shadow(0 6px 10px rgba(0, 0, 0, 0.55));
+  }
+  .slot-card img.cutout-img { width: 52px; height: 52px; margin-bottom: 4px; }
+  .slot-emoji { font-size: 40px; line-height: 1.1; margin-bottom: 4px; filter: drop-shadow(0 6px 10px rgba(0, 0, 0, 0.55)); }
   .slot-card .s-title { font-size: 9px; font-weight: 900; text-transform: uppercase; max-width: 115px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .slot-card .s-price { font-size: 11px; font-weight: 900; color: #fbbf24; margin-top: 2px; }
   .duel-arrow { font-size: 18px; font-weight: 900; color: #38bdf8; }
@@ -964,6 +973,7 @@ APP_HTML = """<!DOCTYPE html>
     inset: 0;
     border-radius: 50%;
     z-index: 6;
+    transform: rotate(0deg);
   }
   .arrow-pointer {
     position: absolute;
@@ -1113,16 +1123,16 @@ APP_HTML = """<!DOCTYPE html>
     padding: 2px 5px;
     border-radius: 5px;
   }
-  .gift-card img {
-    width: 46px;
-    height: 46px;
-    object-fit: contain;
+  .gift-card img.cutout-img {
+    width: 52px;
+    height: 52px;
     margin-bottom: 4px;
   }
   .card-emoji {
-    font-size: 36px;
+    font-size: 38px;
     line-height: 1.15;
     margin-bottom: 4px;
+    filter: drop-shadow(0 6px 10px rgba(0, 0, 0, 0.55));
   }
   .gift-card .g-name {
     font-size: 9px;
@@ -1256,11 +1266,11 @@ APP_HTML = """<!DOCTYPE html>
     background: rgba(10, 17, 34, 0.85);
     border: 1px dashed rgba(56, 189, 248, 0.45);
     border-radius: 12px;
-    padding: 10px;
+    padding: 8px 10px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 6px;
     margin-top: 8px;
   }
   .ref-link-text {
@@ -1269,12 +1279,30 @@ APP_HTML = """<!DOCTYPE html>
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    flex: 1;
+    min-width: 0;
+  }
+  .ref-btns {
+    display: flex;
+    gap: 5px;
+    flex-shrink: 0;
   }
   .copy-btn {
     background: linear-gradient(135deg, #38bdf8, #2563eb);
     border: none;
     border-radius: 8px;
-    padding: 6px 10px;
+    padding: 6px 9px;
+    color: #fff;
+    font-size: 10px;
+    font-weight: 900;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .invite-btn {
+    background: linear-gradient(135deg, #22c55e, #15803d);
+    border: none;
+    border-radius: 8px;
+    padding: 6px 9px;
     color: #fff;
     font-size: 10px;
     font-weight: 900;
@@ -1335,7 +1363,7 @@ APP_HTML = """<!DOCTYPE html>
     background: radial-gradient(circle, rgba(251, 191, 36, 0.32), rgba(24, 18, 8, 0.95));
     border-color: rgba(251, 191, 36, 0.5);
   }
-  .drum-slot img { width: 42px; height: 42px; object-fit: contain; }
+  .drum-slot img.cutout-img { width: 44px; height: 44px; }
   .drum-slot .star-num { font-size: 17px; font-weight: 900; color: #fbbf24; }
   .drum-slot .sub-txt { font-size: 8px; font-weight: 900; color: #cbd5e1; margin-top: 2px; }
 
@@ -1357,7 +1385,6 @@ APP_HTML = """<!DOCTYPE html>
     cursor: pointer;
   }
 
-  /* Модальное окно быстрого пополнения по нажатию на + */
   .modal-backdrop {
     position: fixed;
     inset: 0;
@@ -1440,7 +1467,6 @@ APP_HTML = """<!DOCTYPE html>
 
 <div class="toast" id="toast"></div>
 
-<!-- Модалка быстрого пополнения через + -->
 <div class="modal-backdrop" id="topupModal" onclick="if(event.target===this)closeTopupModal()">
   <div class="modal-card">
     <div class="modal-head">
@@ -1551,7 +1577,10 @@ APP_HTML = """<!DOCTYPE html>
       <div style="font-size:11px;font-weight:900;color:#cbd5e1;margin-top:12px;">РЕФЕРАЛЬНАЯ ССЫЛКА (ЗАСЧИТЫВАЕТСЯ ПОСЛЕ ФРИ-СПИНА):</div>
       <div class="ref-box">
         <div class="ref-link-text" id="refLinkText">https://t.me/UpgraderGiftGame_bot?start=ref_0</div>
-        <button class="copy-btn" onclick="copyRefLink()">КОПИРОВАТЬ</button>
+        <div class="ref-btns">
+          <button class="copy-btn" onclick="copyRefLink()">КОПИРОВАТЬ</button>
+          <button class="invite-btn" onclick="inviteFriend()">ПРИГЛАСИТЬ</button>
+        </div>
       </div>
 
       <div style="font-size:11px;font-weight:900;color:#cbd5e1;margin-top:12px;">ПОПОЛНЕНО ЗВЁЗД: <span id="profDepBig">0</span> / 25 ⭐️</div>
@@ -1595,6 +1624,7 @@ tg.expand();
 
 const tgUser = tg.initDataUnsafe?.user || { id: 999999, first_name: "Игрок", username: "" };
 const refUrl = `https://t.me/UpgraderGiftGame_bot?start=ref_${tgUser.id}`;
+const inviteMessage = `🎄 Залетай в UpgraderGift! Крути фри-спин, улучшай подарки и NFT до 95 000 ⭐️:\n${refUrl}`;
 const STORAGE_KEY = `upg_backup_${tgUser.id}`;
 
 document.getElementById("profFullName").innerText = [tgUser.first_name, tgUser.last_name].filter(Boolean).join(" ") || "Игрок";
@@ -1606,6 +1636,10 @@ if (tgUser.photo_url) {
   document.getElementById("profAvatarBox").innerHTML = `<img src="${tgUser.photo_url}">`;
 } else if (tgUser.first_name) {
   document.getElementById("profAvatarBox").innerText = tgUser.first_name[0].toUpperCase();
+}
+
+function giftImg(slug) {
+  return `https://fragments.tools/gifts/${slug}/thumb.webp`;
 }
 
 const STANDARD_GIFTS = [
@@ -1623,19 +1657,25 @@ const STANDARD_GIFTS = [
 ];
 
 const NFT_GIFTS = [
-  { id: "bdaycandle", name: "B-DAY CANDLE", price: 1500, isNft: true, emoji: "", img: "https://nft.fragment.com/gift/bdaycandle-1.medium.jpg" },
-  { id: "lolpop", name: "LOL POP", price: 1800, isNft: true, emoji: "", img: "https://nft.fragment.com/gift/lolpop-1.medium.jpg" },
-  { id: "homemadecake", name: "HOMEMADE CAKE", price: 2200, isNft: true, emoji: "", img: "https://nft.fragment.com/gift/homemadecake-1.medium.jpg" },
-  { id: "chillflame", name: "CHILL FLAME", price: 2800, isNft: true, emoji: "", img: "https://nft.fragment.com/gift/chillflame-1.medium.jpg" },
-  { id: "hexpot", name: "HEX POT", price: 3500, isNft: true, emoji: "", img: "https://nft.fragment.com/gift/hexpot-1.medium.jpg" },
-  { id: "trappedheart", name: "TRAPPED HEART", price: 6500, isNft: true, emoji: "", img: "https://nft.fragment.com/gift/trappedheart-1.medium.jpg" },
-  { id: "electricskull", name: "ELECTRIC SKULL", price: 9500, isNft: true, emoji: "", img: "https://nft.fragment.com/gift/electricskull-1.medium.jpg" },
-  { id: "kissedfrog", name: "KISSED FROG", price: 16000, isNft: true, emoji: "", img: "https://nft.fragment.com/gift/kissedfrog-1.medium.jpg" },
-  { id: "iongem", name: "ION GEM", price: 24000, isNft: true, emoji: "", img: "https://nft.fragment.com/gift/iongem-1.medium.jpg" },
-  { id: "scaredcat", name: "SCARED CAT", price: 38000, isNft: true, emoji: "", img: "https://nft.fragment.com/gift/scaredcat-1.medium.jpg" },
-  { id: "preciouspeach", name: "PRECIOUS PEACH", price: 55000, isNft: true, emoji: "", img: "https://nft.fragment.com/gift/preciouspeach-1.medium.jpg" },
-  { id: "durovscap", name: "DUROV'S CAP", price: 70000, isNft: true, emoji: "", img: "https://nft.fragment.com/gift/durovscap-1.medium.jpg" },
-  { id: "plushpepe", name: "PLUSH PEPE", price: 95000, isNft: true, emoji: "", img: "https://nft.fragment.com/gift/plushpepe-1.medium.jpg" }
+  { id: "bdaycandle", name: "B-DAY CANDLE", price: 1500, isNft: true, emoji: "🕯️", img: giftImg("bdaycandle") },
+  { id: "lolpop", name: "LOL POP", price: 1800, isNft: true, emoji: "🍭", img: giftImg("lolpop") },
+  { id: "homemadecake", name: "HOMEMADE CAKE", price: 2200, isNft: true, emoji: "🧁", img: giftImg("homemadecake") },
+  { id: "chillflame", name: "CHILL FLAME", price: 2800, isNft: true, emoji: "🔥", img: giftImg("chillflame") },
+  { id: "hexpot", name: "HEX POT", price: 3500, isNft: true, emoji: "🧪", img: giftImg("hexpot") },
+  { id: "candy_cane", name: "CANDY CANE", price: 4200, isNft: true, emoji: "🍬", img: giftImg("candycane") },
+  { id: "santa_hat", name: "SANTA HAT", price: 4800, isNft: true, emoji: "🎅", img: giftImg("santahat") },
+  { id: "jack_in_box", name: "JACK IN BOX", price: 5500, isNft: true, emoji: "🃏", img: giftImg("jackinthebox") },
+  { id: "trappedheart", name: "TRAPPED HEART", price: 6500, isNft: true, emoji: "💘", img: giftImg("trappedheart") },
+  { id: "jester_hat", name: "JESTER HAT", price: 7800, isNft: true, emoji: "🎩", img: giftImg("jesterhat") },
+  { id: "electricskull", name: "ELECTRIC SKULL", price: 9500, isNft: true, emoji: "💀", img: giftImg("electricskull") },
+  { id: "light_sword", name: "LIGHT SWORD", price: 12500, isNft: true, emoji: "⚔️", img: giftImg("lightsword") },
+  { id: "kissedfrog", name: "KISSED FROG", price: 16000, isNft: true, emoji: "🐸", img: giftImg("kissedfrog") },
+  { id: "snoop_dogg", name: "SNOOP DOGG", price: 20000, isNft: true, emoji: "🐶", img: giftImg("snoopdogg") },
+  { id: "iongem", name: "ION GEM", price: 24000, isNft: true, emoji: "🔮", img: giftImg("iongem") },
+  { id: "scaredcat", name: "SCARED CAT", price: 38000, isNft: true, emoji: "🐈‍⬛", img: giftImg("scaredcat") },
+  { id: "preciouspeach", name: "PRECIOUS PEACH", price: 55000, isNft: true, emoji: "🍑", img: giftImg("preciouspeach") },
+  { id: "durovscap", name: "DUROV'S CAP", price: 70000, isNft: true, emoji: "🧢", img: giftImg("durovscap") },
+  { id: "plushpepe", name: "PLUSH PEPE", price: 95000, isNft: true, emoji: "🐸", img: giftImg("plushpepe") }
 ];
 
 const ALL_GIFTS = [...STANDARD_GIFTS, ...NFT_GIFTS];
@@ -1653,12 +1693,27 @@ let state = {
   spinning: false,
   upgradingLock: false,
   dailySpinning: false,
-  inProfile: false
+  inProfile: false,
+  currentRotorDeg: 0
 };
 
+function resolveGiftSrc(item) {
+  if (item.img) return item.img;
+  if (item.id) {
+    const cleanSlug = item.id.replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
+    const matched = ALL_GIFTS.find(g => g.id === item.id || g.id.replace(/[^a-zA-Z0-9]/g, "") === cleanSlug);
+    if (matched && matched.img) return matched.img;
+  }
+  return "";
+}
+
 function renderMedia(item, isSlot = false) {
-  if (item.img) return `<img src="${item.img}">`;
-  return `<div class="${isSlot ? 'slot-emoji' : 'card-emoji'}">${item.emoji || '🎁'}</div>`;
+  const src = resolveGiftSrc(item);
+  const fbEmoji = item.emoji || "🎁";
+  if (src) {
+    return `<img class="cutout-img" src="${src}" alt="${item.name || 'gift'}" onerror="this.outerHTML='<div class=\\'${isSlot ? 'slot-emoji' : 'card-emoji'}\\'>${fbEmoji}</div>'">`;
+  }
+  return `<div class="${isSlot ? 'slot-emoji' : 'card-emoji'}">${fbEmoji}</div>`;
 }
 
 function notify(text) {
@@ -1800,6 +1855,15 @@ function toggleProfileView() {
 function copyRefLink() {
   navigator.clipboard?.writeText(refUrl);
   notify("📋 Реферальная ссылка скопирована!");
+}
+
+function inviteFriend() {
+  const shareLink = `https://t.me/share/url?url=${encodeURIComponent(refUrl)}&text=${encodeURIComponent("🎄 Залетай в UpgraderGift! Крути фри-спин и улучшай подарки до 95 000 ⭐️")}`;
+  if (tg.openTelegramLink) {
+    tg.openTelegramLink(shareLink);
+  } else {
+    window.open(shareLink, "_blank");
+  }
 }
 
 async function activatePromo() {
@@ -2204,38 +2268,47 @@ async function runUpgrade() {
     ? (Math.random() * Math.max(2, winDeg - 6) + 2)
     : (winDeg + 6 + Math.random() * (360 - winDeg - 12));
 
-  const totalRotation = 360 * 6 + stopAngle;
   const rotor = document.getElementById("arrowRotor");
+  const startDeg = state.currentRotorDeg % 360;
   rotor.style.transition = "none";
-  rotor.style.transform = "rotate(0deg)";
+  rotor.style.transform = `rotate(${startDeg}deg)`;
+  void rotor.offsetWidth;
 
-  requestAnimationFrame(() => {
-    rotor.style.transition = "transform 3.6s cubic-bezier(0.12, 0.85, 0.18, 1)";
-    rotor.style.transform = `rotate(${totalRotation}deg)`;
-  });
+  const deltaDeg = 360 * 5 + ((stopAngle - startDeg + 360) % 360);
+  const targetDeg = startDeg + deltaDeg;
+
+  rotor.style.transition = "transform 3.5s cubic-bezier(0.12, 0.85, 0.18, 1)";
+  rotor.style.transform = `rotate(${targetDeg}deg)`;
 
   setTimeout(() => {
-    state.spinning = false;
-    state.upgradingLock = false;
-    state._lockedChance = 0;
+    // Плавный возврат стрелки наверх (0deg)
+    rotor.style.transition = "transform 0.45s ease-out";
+    rotor.style.transform = "rotate(0deg)";
+    state.currentRotorDeg = 0;
 
-    if (serverInv) {
-      state.inventory = serverInv;
-    } else {
-      state.inventory.splice(state.selectedInvIdx, 1);
-      if (isWin) state.inventory.unshift({ ...targetItem });
-    }
-    state.selectedInvIdx = 0;
-    autoFixTargetIfNeeded();
-    saveLocalBackup();
+    setTimeout(() => {
+      state.spinning = false;
+      state.upgradingLock = false;
+      state._lockedChance = 0;
 
-    if (isWin) {
-      notify(`🎉 УСПЕХ! Выигран ${targetItem.name} (${targetItem.price} ⭐️)!`);
-    } else {
-      notify("💥 Не повезло! Подарок сгорел");
-    }
-    refreshAll();
-  }, 3750);
+      if (serverInv) {
+        state.inventory = serverInv;
+      } else {
+        state.inventory.splice(state.selectedInvIdx, 1);
+        if (isWin) state.inventory.unshift({ ...targetItem });
+      }
+      state.selectedInvIdx = 0;
+      autoFixTargetIfNeeded();
+      saveLocalBackup();
+
+      if (isWin) {
+        notify(`🎉 УСПЕХ! Выигран ${targetItem.name} (${targetItem.price} ⭐️)!`);
+      } else {
+        notify("💥 Не повезло! Подарок сгорел");
+      }
+      refreshAll();
+    }, 460);
+  }, 3550);
 }
 
 const STAR_PRIZES = [1, 2, 4, 8];
@@ -2258,7 +2331,7 @@ function buildDailyTape(forcedStar = null) {
       const g = NFT_GIFTS[Math.floor(Math.random() * NFT_GIFTS.length)];
       html += `
         <div class="drum-slot">
-          <img src="${g.img}">
+          ${renderMedia(g, false)}
           <div class="sub-txt">${g.name}</div>
         </div>
       `;
@@ -2381,286 +2454,3 @@ loadState();
 </script>
 </body>
 </html>
-"""
-
-
-async def handle_index(request):
-    return web.Response(text=APP_HTML, content_type="text/html")
-
-
-async def api_get_state(request):
-    uid = int(request.query.get("user_id", 0))
-    uname = request.query.get("username", "")
-    data = await get_user_data(uid, username=uname)
-    return web.json_response(data)
-
-
-async def api_set_state(request):
-    body = await request.json()
-    uid = int(body.get("user_id", 0))
-    stars = float(body.get("stars", 0))
-    inv = json.dumps(body.get("inventory", []))
-    daily_used = bool(body.get("daily_used", False))
-    added_deposit = max(0.0, float(body.get("added_deposit", 0) or 0))
-
-    await get_user_data(uid)
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            """
-            UPDATE users
-            SET stars = ?,
-                inventory = ?,
-                deposited_stars = ROUND(deposited_stars + ?, 2)
-            WHERE user_id = ?
-            """,
-            (round(stars, 2), inv, round(added_deposit, 2), uid),
-        )
-        if daily_used:
-            now_ts = int(time.time())
-            await db.execute(
-                "UPDATE users SET last_daily_spin = ? WHERE user_id = ?",
-                (now_ts, uid),
-            )
-            cur = await db.execute("SELECT referrer_id, ref_counted FROM users WHERE user_id = ?", (uid,))
-            ref_row = await cur.fetchone()
-            if ref_row and ref_row[0] is not None and int(ref_row[1] or 0) == 0:
-                ref_uid = int(ref_row[0])
-                await db.execute("UPDATE users SET ref_counted = 1 WHERE user_id = ?", (uid,))
-                await db.execute(
-                    """
-                    UPDATE users
-                    SET referrals_count = referrals_count + 1,
-                        stars = ROUND(stars + ?, 2)
-                    WHERE user_id = ?
-                    """,
-                    (REF_SPIN_BONUS_STARS, ref_uid),
-                )
-        await db.commit()
-
-    updated = await get_user_data(uid)
-    return web.json_response({
-        "ok": True,
-        "stars": updated["stars"],
-        "deposited_stars": updated["deposited_stars"],
-        "referrals": updated["referrals"],
-    })
-
-
-async def api_upgrade(request):
-    body = await request.json()
-    uid = int(body.get("user_id", 0))
-    inv_idx = int(body.get("inv_idx", 0))
-    display_chance = float(body.get("display_chance", 0))
-    target_is_nft = bool(body.get("target_is_nft", False))
-    target_price = float(body.get("target_price", 0))
-
-    target_item = {
-        "id": body.get("target_id", ""),
-        "name": body.get("target_name", ""),
-        "price": target_price,
-        "isNft": target_is_nft,
-        "emoji": body.get("target_emoji", ""),
-        "img": body.get("target_img", ""),
-    }
-
-    data = await get_user_data(uid)
-    inv = data["inventory"]
-    rig_mode = data["rig_mode"]
-
-    if not (0 <= inv_idx < len(inv)):
-        return web.json_response({"ok": False, "win": False, "inventory": inv})
-
-    source_item = inv[inv_idx]
-    if target_price <= float(source_item.get("price", 0)):
-        return web.json_response({"ok": False, "win": False, "inventory": inv})
-
-    inv.pop(inv_idx)
-
-    if rig_mode == "lose0":
-        is_win = False
-    elif rig_mode == "win100":
-        is_win = True
-    else:
-        can_win_item = (not target_is_nft and target_price <= MAX_NORMAL_WIN_PRICE)
-        if not can_win_item:
-            is_win = False
-        else:
-            effective_chance = display_chance
-            if rig_mode == "boost35":
-                effective_chance = min(98.0, display_chance + 35.0)
-            elif rig_mode == "boost15":
-                effective_chance = min(95.0, display_chance + 15.0)
-            is_win = (random.random() * 100.0) < effective_chance
-
-    if is_win:
-        inv.insert(0, target_item)
-
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE users SET inventory = ? WHERE user_id = ?", (json.dumps(inv), uid))
-        await db.commit()
-
-    return web.json_response({"ok": True, "win": is_win, "inventory": inv})
-
-
-async def api_promo(request):
-    body = await request.json()
-    uid = int(body.get("user_id", 0))
-    code = str(body.get("code", "")).strip().upper()
-    if uid <= 0 or not code:
-        return web.json_response({"ok": False, "error": "Некорректный промокод"})
-
-    await get_user_data(uid)
-    async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute("SELECT reward, max_uses, used_count FROM promocodes WHERE code = ?", (code,))
-        row = await cur.fetchone()
-        if not row:
-            return web.json_response({"ok": False, "error": "Такого промокода нет"})
-
-        reward, max_uses, used_count = float(row[0]), int(row[1]), int(row[2])
-        if max_uses != -1 and used_count >= max_uses:
-            return web.json_response({"ok": False, "error": "Лимит активаций исчерпан"})
-
-        cur2 = await db.execute("SELECT 1 FROM promo_activations WHERE user_id = ? AND code = ?", (uid, code))
-        if await cur2.fetchone():
-            return web.json_response({"ok": False, "error": "Ты уже активировал этот код"})
-
-        await db.execute("INSERT INTO promo_activations (user_id, code) VALUES (?, ?)", (uid, code))
-        await db.execute("UPDATE promocodes SET used_count = used_count + 1 WHERE code = ?", (code,))
-        await db.execute("UPDATE users SET stars = ROUND(stars + ?, 2) WHERE user_id = ?", (reward, uid))
-        await db.commit()
-
-        cur3 = await db.execute("SELECT stars FROM users WHERE user_id = ?", (uid,))
-        new_stars = round(float((await cur3.fetchone())[0]), 2)
-
-    return web.json_response({"ok": True, "reward": reward, "stars": new_stars})
-
-
-async def api_withdraw(request):
-    body = await request.json()
-    uid = int(body.get("user_id", 0))
-    uname = body.get("username", "Игрок")
-    inv_idx = int(body.get("inv_idx", -1))
-
-    data = await get_user_data(uid)
-    inv = data["inventory"]
-    refs = data["referrals"]
-    dep = data["deposited_stars"]
-
-    need_refs = max(0, WITHDRAW_MIN_REFERRALS - refs)
-    need_dep = max(0.0, WITHDRAW_MIN_DEPOSIT - dep)
-    if need_refs > 0 or need_dep > 0:
-        parts = []
-        if need_refs > 0:
-            parts.append(f"пригласить ещё {need_refs} друг(а/ей) после фри-спина")
-        if need_dep > 0:
-            dep_str = int(need_dep) if need_dep.is_integer() else need_dep
-            parts.append(f"пополнить баланс ещё на {dep_str} ⭐️")
-        return web.json_response({
-            "ok": False,
-            "error": f"Для вывода нужно: {' и '.join(parts)}"
-        })
-
-    if not (0 <= inv_idx < len(inv)):
-        return web.json_response({"ok": False, "error": "Подарок не найден в инвентаре"})
-
-    item = inv.pop(inv_idx)
-    gname = item.get("name", "Подарок")
-    gprice = int(item.get("price", 0))
-    gemoji = item.get("emoji", "🎁")
-
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE users SET inventory = ? WHERE user_id = ?", (json.dumps(inv), uid))
-        await db.commit()
-
-    if not TELEGRAM_GIFT_IDS:
-        await refresh_telegram_gifts()
-
-    real_gift_id = TELEGRAM_GIFT_IDS.get((gemoji, gprice))
-    sent_ok = False
-    fail_reason = ""
-
-    if real_gift_id and uid > 0:
-        try:
-            await bot.send_gift(
-                user_id=uid,
-                gift_id=real_gift_id,
-                text="🎁 Ваш подарок из UpgraderGift!",
-            )
-            sent_ok = True
-        except Exception as e:
-            fail_reason = str(e)
-            logging.warning(f"Не удалось авто-отправить подарок {gname} для {uid}: {e}")
-
-    if sent_ok:
-        try:
-            await bot.send_message(
-                chat_id=uid,
-                text=f"🎁 Подарок <b>{gname}</b> ({gprice} ⭐️) успешно отправлен на ваш аккаунт Telegram!",
-                parse_mode="HTML",
-            )
-        except Exception:
-            pass
-    elif ADMIN_CHAT_ID:
-        try:
-            await bot.send_message(
-                chat_id=ADMIN_CHAT_ID,
-                text=(
-                    f"📤 <b>ЗАЯВКА НА РУЧНОЙ ВЫВОД ПОДАРКА</b>\n\n"
-                    f"👤 Игрок: @{uname} (ID: <code>{uid}</code>)\n"
-                    f"👥 Рефералов (с фри-спином): <b>{refs}</b>\n"
-                    f"💳 Пополнено звёзд: <b>{dep} ⭐️</b>\n"
-                    f"🎁 Подарок: <b>{gname}</b> ({gprice} ⭐️)\n"
-                    f"ℹ️ Причина авто-отправки: <code>{fail_reason or 'нужен ручной перевод'}</code>"
-                ),
-                parse_mode="HTML",
-            )
-        except Exception:
-            pass
-
-    return web.json_response({"ok": True, "sent": sent_ok, "inventory": inv})
-
-
-async def api_invoice(request):
-    amount = int(request.query.get("amount", 100))
-    if amount < 1:
-        amount = 1
-    link = await bot.create_invoice_link(
-        title=f"Пополнение UpgraderGift: {amount} ⭐️",
-        description=f"Зачисление {amount} звезд на баланс UpgraderGift",
-        payload=f"upg_topup_{amount}",
-        provider_token="",
-        currency="XTR",
-        prices=[LabeledPrice(label="Stars", amount=amount)],
-    )
-    return web.json_response({"link": link})
-
-
-async def start_web():
-    app = web.Application()
-    app.router.add_get("/", handle_index)
-    app.router.add_get("/api/state", api_get_state)
-    app.router.add_post("/api/state", api_set_state)
-    app.router.add_post("/api/upgrade", api_upgrade)
-    app.router.add_post("/api/promo", api_promo)
-    app.router.add_post("/api/withdraw", api_withdraw)
-    app.router.add_get("/api/invoice", api_invoice)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    port = int(os.environ.get("PORT", 10000))
-    site = web.TCPSite(runner, "0.0.0.0", port)
-    await site.start()
-
-
-async def main():
-    await init_db()
-    await refresh_telegram_gifts()
-    await start_web()
-    await bot.set_chat_menu_button(
-        menu_button=MenuButtonWebApp(text="⚡ Upgrader", web_app=WebAppInfo(url=WEBAPP_URL))
-    )
-    await bot.delete_webhook(drop_pending_updates=True)
-    await dp.start_polling(bot)
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
