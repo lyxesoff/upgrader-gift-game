@@ -5,6 +5,7 @@ import os
 import random
 import time
 import aiosqlite
+import asyncpg
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, CommandObject, Command
@@ -25,13 +26,13 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "9046903041:AAEzqkR1iKykzHv0RP9YndcAiulX4sMzY
 BOT_USERNAME = os.getenv("BOT_USERNAME", "UpgraderGiftGame_bot")
 WEBAPP_URL = os.getenv("WEBAPP_URL", "https://upgrader-gift-game.onrender.com")
 ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "huylop")
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 DB_PATH = os.getenv("DB_PATH", "upgrader.db")
 
 WITHDRAW_MIN_REFERRALS = 4
 WITHDRAW_MIN_DEPOSIT = 25.0
 REF_SPIN_BONUS_STARS = 15.0
 
-# Настройки напоминаний неактивным игрокам (в секундах)
 INACTIVE_AFTER_SECONDS = int(os.getenv("INACTIVE_AFTER_SECONDS", str(24 * 3600)))
 REMINDER_COOLDOWN_SECONDS = int(os.getenv("REMINDER_COOLDOWN_SECONDS", str(24 * 3600)))
 REMINDER_CHECK_INTERVAL = int(os.getenv("REMINDER_CHECK_INTERVAL", str(6 * 3600)))
@@ -46,6 +47,7 @@ except ValueError:
     ADMIN_CHAT_ID = 0
 
 REGULAR_GIFTS_BY_STARS: dict[int, list[str]] = {}
+PG_POOL: asyncpg.Pool | None = None
 
 INITIAL_PROMOS = [
     ("SNOW15", 15, 50),
@@ -135,8 +137,74 @@ def pick_regular_gift_id(price: int) -> str | None:
     return random.choice(best_ids)
 
 
+async def get_pg_pool() -> asyncpg.Pool:
+    global PG_POOL
+    if PG_POOL is None:
+        PG_POOL = await asyncpg.create_pool(
+            dsn=DATABASE_URL,
+            min_size=1,
+            max_size=8,
+            statement_cache_size=0,
+        )
+    return PG_POOL
+
+
 async def init_db():
     now_ts = int(time.time())
+    if DATABASE_URL:
+        pool = await get_pg_pool()
+        async with pool.acquire() as conn:
+            await conn.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id BIGINT PRIMARY KEY,
+                    username TEXT NOT NULL DEFAULT '',
+                    stars DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    deposited_stars DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    inventory TEXT NOT NULL DEFAULT '[]',
+                    referrer_id BIGINT DEFAULT NULL,
+                    ref_counted INTEGER NOT NULL DEFAULT 0,
+                    referrals_count INTEGER NOT NULL DEFAULT 0,
+                    last_daily_spin BIGINT NOT NULL DEFAULT 0,
+                    rig_mode TEXT NOT NULL DEFAULT 'normal',
+                    last_seen BIGINT NOT NULL DEFAULT {now_ts},
+                    last_reminder BIGINT NOT NULL DEFAULT 0
+                )
+                """
+            )
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS promocodes (
+                    code TEXT PRIMARY KEY,
+                    reward DOUBLE PRECISION NOT NULL,
+                    max_uses INTEGER NOT NULL,
+                    used_count INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS promo_activations (
+                    user_id BIGINT NOT NULL,
+                    code TEXT NOT NULL,
+                    PRIMARY KEY (user_id, code)
+                )
+                """
+            )
+            for code, reward, max_uses in INITIAL_PROMOS:
+                await conn.execute(
+                    """
+                    INSERT INTO promocodes (code, reward, max_uses, used_count)
+                    VALUES ($1, $2, $3, 0)
+                    ON CONFLICT (code) DO NOTHING
+                    """,
+                    code,
+                    float(reward),
+                    int(max_uses),
+                )
+        logging.info("База PostgreSQL (Supabase) подключена и готова!")
+        return
+
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
             f"""
@@ -175,23 +243,6 @@ async def init_db():
             )
             """
         )
-        for col_sql in [
-            "ALTER TABLE users ADD COLUMN username TEXT NOT NULL DEFAULT ''",
-            "ALTER TABLE users ADD COLUMN deposited_stars REAL NOT NULL DEFAULT 0",
-            "ALTER TABLE users ADD COLUMN inventory TEXT NOT NULL DEFAULT '[]'",
-            "ALTER TABLE users ADD COLUMN referrer_id INTEGER DEFAULT NULL",
-            "ALTER TABLE users ADD COLUMN ref_counted INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE users ADD COLUMN referrals_count INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE users ADD COLUMN last_daily_spin INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE users ADD COLUMN rig_mode TEXT NOT NULL DEFAULT 'normal'",
-            f"ALTER TABLE users ADD COLUMN last_seen INTEGER NOT NULL DEFAULT {now_ts}",
-            "ALTER TABLE users ADD COLUMN last_reminder INTEGER NOT NULL DEFAULT 0",
-        ]:
-            try:
-                await db.execute(col_sql)
-            except Exception:
-                pass
-
         for code, reward, max_uses in INITIAL_PROMOS:
             await db.execute(
                 "INSERT OR IGNORE INTO promocodes (code, reward, max_uses, used_count) VALUES (?, ?, ?, 0)",
@@ -200,18 +251,88 @@ async def init_db():
         await db.commit()
 
 
-async def touch_user_activity(user_id: int):
-    if user_id <= 0:
-        return
-    now_ts = int(time.time())
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE users SET last_seen = ? WHERE user_id = ?", (now_ts, user_id))
-        await db.commit()
-
-
 async def get_user_data(user_id: int, username: str = "", ref_id: int | None = None) -> dict:
     clean_uname = username.lstrip("@").lower() if username else ""
     now_ts = int(time.time())
+
+    if DATABASE_URL:
+        pool = await get_pg_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT stars, inventory, referrals_count, last_daily_spin, rig_mode,
+                       username, deposited_stars, referrer_id, ref_counted
+                FROM users WHERE user_id = $1
+                """,
+                user_id,
+            )
+            if not row:
+                valid_ref = ref_id if (ref_id and ref_id != user_id) else None
+                if valid_ref:
+                    ref_exists = await conn.fetchval("SELECT 1 FROM users WHERE user_id = $1", valid_ref)
+                    if not ref_exists:
+                        valid_ref = None
+                await conn.execute(
+                    """
+                    INSERT INTO users (
+                        user_id, username, stars, deposited_stars, inventory,
+                        referrer_id, ref_counted, referrals_count, last_daily_spin,
+                        rig_mode, last_seen, last_reminder
+                    )
+                    VALUES ($1, $2, 0, 0, '[]', $3, 0, 0, 0, 'normal', $4, 0)
+                    ON CONFLICT (user_id) DO NOTHING
+                    """,
+                    user_id,
+                    clean_uname,
+                    valid_ref,
+                    now_ts,
+                )
+                return {
+                    "is_new": True,
+                    "stars": 0.0,
+                    "deposited_stars": 0.0,
+                    "inventory": [],
+                    "referrals": 0,
+                    "ref_pending_spin": bool(valid_ref),
+                    "daily_cd": 0,
+                    "last_daily_spin": 0,
+                    "rig_mode": "normal",
+                }
+
+            if clean_uname and clean_uname != (row["username"] or ""):
+                await conn.execute(
+                    "UPDATE users SET last_seen = $1, username = $2 WHERE user_id = $3",
+                    now_ts,
+                    clean_uname,
+                    user_id,
+                )
+            else:
+                await conn.execute(
+                    "UPDATE users SET last_seen = $1 WHERE user_id = $2",
+                    now_ts,
+                    user_id,
+                )
+
+            try:
+                inv = json.loads(row["inventory"]) if row["inventory"] else []
+            except Exception:
+                inv = []
+            last_spin_ts = int(row["last_daily_spin"] or 0)
+            daily_cd = max(0, 86400 - (now_ts - last_spin_ts))
+            has_referrer = row["referrer_id"] is not None
+            ref_counted = int(row["ref_counted"] or 0) == 1
+            return {
+                "is_new": False,
+                "stars": round(float(row["stars"]), 2),
+                "inventory": inv,
+                "referrals": int(row["referrals_count"] or 0),
+                "daily_cd": daily_cd,
+                "last_daily_spin": last_spin_ts,
+                "rig_mode": row["rig_mode"] or "normal",
+                "deposited_stars": round(float(row["deposited_stars"] or 0), 2),
+                "ref_pending_spin": bool(has_referrer and not ref_counted),
+            }
+
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute(
             """
@@ -248,6 +369,7 @@ async def get_user_data(user_id: int, username: str = "", ref_id: int | None = N
                 "referrals": 0,
                 "ref_pending_spin": bool(valid_ref),
                 "daily_cd": 0,
+                "last_daily_spin": 0,
                 "rig_mode": "normal",
             }
 
@@ -264,7 +386,8 @@ async def get_user_data(user_id: int, username: str = "", ref_id: int | None = N
             inv = json.loads(row[1]) if row[1] else []
         except Exception:
             inv = []
-        daily_cd = max(0, 86400 - (now_ts - int(row[3] or 0)))
+        last_spin_ts = int(row[3] or 0)
+        daily_cd = max(0, 86400 - (now_ts - last_spin_ts))
         has_referrer = row[7] is not None
         ref_counted = int(row[8] or 0) == 1
         return {
@@ -273,6 +396,7 @@ async def get_user_data(user_id: int, username: str = "", ref_id: int | None = N
             "inventory": inv,
             "referrals": int(row[2] or 0),
             "daily_cd": daily_cd,
+            "last_daily_spin": last_spin_ts,
             "rig_mode": row[4] or "normal",
             "deposited_stars": round(float(row[6] or 0), 2),
             "ref_pending_spin": bool(has_referrer and not ref_counted),
@@ -284,29 +408,49 @@ async def send_inactive_reminders_once():
     cutoff_seen = now_ts - INACTIVE_AFTER_SECONDS
     cutoff_rem = now_ts - REMINDER_COOLDOWN_SECONDS
 
-    async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute(
-            """
-            SELECT user_id FROM users
-            WHERE user_id > 0
-              AND last_seen <= ?
-              AND last_reminder <= ?
-            """,
-            (cutoff_seen, cutoff_rem),
-        )
-        rows = await cur.fetchall()
+    if DATABASE_URL:
+        pool = await get_pg_pool()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT user_id FROM users
+                WHERE user_id > 0
+                  AND last_seen <= $1
+                  AND last_reminder <= $2
+                """,
+                cutoff_seen,
+                cutoff_rem,
+            )
+            uids = [int(r["user_id"]) for r in rows]
+    else:
+        async with aiosqlite.connect(DB_PATH) as db:
+            cur = await db.execute(
+                """
+                SELECT user_id FROM users
+                WHERE user_id > 0
+                  AND last_seen <= ?
+                  AND last_reminder <= ?
+                """,
+                (cutoff_seen, cutoff_rem),
+            )
+            uids = [int(r[0]) for r in await cur.fetchall()]
 
     kb = InlineKeyboardBuilder()
     kb.button(text="❄️ Зайти в UpgraderGift", web_app=WebAppInfo(url=WEBAPP_URL))
     markup = kb.as_markup()
 
-    for (uid,) in rows:
+    for uid in uids:
         text = random.choice(INACTIVE_REMINDER_TEMPLATES)
         try:
-            await bot.send_message(chat_id=int(uid), text=text, parse_mode="HTML", reply_markup=markup)
-            async with aiosqlite.connect(DB_PATH) as db:
-                await db.execute("UPDATE users SET last_reminder = ? WHERE user_id = ?", (now_ts, int(uid)))
-                await db.commit()
+            await bot.send_message(chat_id=uid, text=text, parse_mode="HTML", reply_markup=markup)
+            if DATABASE_URL:
+                pool = await get_pg_pool()
+                async with pool.acquire() as conn:
+                    await conn.execute("UPDATE users SET last_reminder = $1 WHERE user_id = $2", now_ts, uid)
+            else:
+                async with aiosqlite.connect(DB_PATH) as db:
+                    await db.execute("UPDATE users SET last_reminder = ? WHERE user_id = ?", (now_ts, uid))
+                    await db.commit()
             await asyncio.sleep(0.15)
         except Exception as e:
             logging.debug("Не удалось отправить напоминание игроку %s: %s", uid, e)
@@ -430,24 +574,38 @@ async def step_bal_username(message: Message, state: FSMContext):
         await message.answer("Напиши @username или ID игрока:")
         return
 
-    async with aiosqlite.connect(DB_PATH) as db:
-        if raw.isdigit():
-            cur = await db.execute("SELECT user_id, username, stars FROM users WHERE user_id = ?", (int(raw),))
-        else:
-            cur = await db.execute("SELECT user_id, username, stars FROM users WHERE LOWER(username) = ?", (raw.lower(),))
-        row = await cur.fetchone()
+    if DATABASE_URL:
+        pool = await get_pg_pool()
+        async with pool.acquire() as conn:
+            if raw.isdigit():
+                row = await conn.fetchrow("SELECT user_id, username, stars FROM users WHERE user_id = $1", int(raw))
+            else:
+                row = await conn.fetchrow("SELECT user_id, username, stars FROM users WHERE LOWER(username) = $1", raw.lower())
+        if not row:
+            await message.answer(
+                f"❌ Игрок <code>@{raw}</code> не найден в базе бота.\n"
+                "Пусть он сначала зайдёт в бота, и попробуй снова:",
+                parse_mode="HTML",
+            )
+            return
+        target_uid, target_uname, cur_stars = int(row["user_id"]), row["username"] or str(row["user_id"]), round(float(row["stars"] or 0), 2)
+    else:
+        async with aiosqlite.connect(DB_PATH) as db:
+            if raw.isdigit():
+                cur = await db.execute("SELECT user_id, username, stars FROM users WHERE user_id = ?", (int(raw),))
+            else:
+                cur = await db.execute("SELECT user_id, username, stars FROM users WHERE LOWER(username) = ?", (raw.lower(),))
+            row = await cur.fetchone()
+        if not row:
+            await message.answer(
+                f"❌ Игрок <code>@{raw}</code> не найден в базе бота.\n"
+                "Пусть он сначала зайдёт в бота, и попробуй снова:",
+                parse_mode="HTML",
+            )
+            return
+        target_uid, target_uname, cur_stars = int(row[0]), row[1] or str(row[0]), round(float(row[2] or 0), 2)
 
-    if not row:
-        await message.answer(
-            f"❌ Игрок <code>@{raw}</code> не найден в базе бота.\n"
-            "Пусть он сначала зайдёт в бота, и попробуй снова:",
-            parse_mode="HTML",
-        )
-        return
-
-    target_uid, target_uname, cur_stars = int(row[0]), row[1] or str(row[0]), round(float(row[2] or 0), 2)
     await state.clear()
-
     await message.answer(
         f"💰 Игрок: <b>@{target_uname}</b> (ID: <code>{target_uid}</code>)\n"
         f"Текущий баланс: <b>{fmt_num(cur_stars)} ⭐️</b>\n\n"
@@ -460,6 +618,18 @@ async def step_bal_username(message: Message, state: FSMContext):
 async def apply_balance_delta(target_uid: int, op: str, amount: float) -> tuple[bool, str, float]:
     if amount <= 0:
         return False, "Сумма должна быть больше нуля", 0.0
+    if DATABASE_URL:
+        pool = await get_pg_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT stars, username FROM users WHERE user_id = $1", target_uid)
+            if not row:
+                return False, "Игрок не найден", 0.0
+            old_stars = float(row["stars"] or 0)
+            uname = row["username"] or str(target_uid)
+            new_stars = round(old_stars + amount, 2) if op == "add" else round(max(0.0, old_stars - amount), 2)
+            await conn.execute("UPDATE users SET stars = $1 WHERE user_id = $2", new_stars, target_uid)
+        return True, uname, new_stars
+
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute("SELECT stars, username FROM users WHERE user_id = ?", (target_uid,))
         row = await cur.fetchone()
@@ -467,10 +637,7 @@ async def apply_balance_delta(target_uid: int, op: str, amount: float) -> tuple[
             return False, "Игрок не найден", 0.0
         old_stars = float(row[0] or 0)
         uname = row[1] or str(target_uid)
-        if op == "add":
-            new_stars = round(old_stars + amount, 2)
-        else:
-            new_stars = round(max(0.0, old_stars - amount), 2)
+        new_stars = round(old_stars + amount, 2) if op == "add" else round(max(0.0, old_stars - amount), 2)
         await db.execute("UPDATE users SET stars = ? WHERE user_id = ?", (new_stars, target_uid))
         await db.commit()
     return True, uname, new_stars
@@ -648,6 +815,22 @@ async def msg_promo_reward(message: Message, state: FSMContext):
 
 
 async def save_new_promo(code: str, reward: float, max_uses: int):
+    if DATABASE_URL:
+        pool = await get_pg_pool()
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO promocodes (code, reward, max_uses, used_count)
+                VALUES ($1, $2, $3, 0)
+                ON CONFLICT (code) DO UPDATE
+                SET reward = EXCLUDED.reward, max_uses = EXCLUDED.max_uses, used_count = 0
+                """,
+                code,
+                float(reward),
+                int(max_uses),
+            )
+        return
+
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
             "INSERT OR REPLACE INTO promocodes (code, reward, max_uses, used_count) VALUES (?, ?, ?, 0)",
@@ -707,12 +890,18 @@ async def msg_promo_uses(message: Message, state: FSMContext):
 async def cb_list_promos(call: CallbackQuery):
     if not is_admin_check(call.from_user.id, call.from_user.username or ""):
         return
-    async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute("SELECT code, reward, max_uses, used_count FROM promocodes ORDER BY rowid DESC LIMIT 25")
-        rows = await cur.fetchall()
+    if DATABASE_URL:
+        pool = await get_pg_pool()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch("SELECT code, reward, max_uses, used_count FROM promocodes ORDER BY code DESC LIMIT 25")
+        items = [(r["code"], r["reward"], r["max_uses"], r["used_count"]) for r in rows]
+    else:
+        async with aiosqlite.connect(DB_PATH) as db:
+            cur = await db.execute("SELECT code, reward, max_uses, used_count FROM promocodes ORDER BY rowid DESC LIMIT 25")
+            items = await cur.fetchall()
 
     lines = ["📋 <b>Последние промокоды:</b>\n"]
-    for code, reward, max_uses, used in rows:
+    for code, reward, max_uses, used in items:
         lim = "♾" if max_uses == -1 else str(max_uses)
         lines.append(f"• <code>{code}</code> — <b>{fmt_num(reward)} ⭐️</b> ({used}/{lim})")
 
@@ -748,24 +937,38 @@ async def step_rig_username(message: Message, state: FSMContext):
         await message.answer("Напиши @username или ID игрока:")
         return
 
-    async with aiosqlite.connect(DB_PATH) as db:
-        if raw.isdigit():
-            cur = await db.execute("SELECT user_id, username, rig_mode FROM users WHERE user_id = ?", (int(raw),))
-        else:
-            cur = await db.execute("SELECT user_id, username, rig_mode FROM users WHERE LOWER(username) = ?", (raw.lower(),))
-        row = await cur.fetchone()
+    if DATABASE_URL:
+        pool = await get_pg_pool()
+        async with pool.acquire() as conn:
+            if raw.isdigit():
+                row = await conn.fetchrow("SELECT user_id, username, rig_mode FROM users WHERE user_id = $1", int(raw))
+            else:
+                row = await conn.fetchrow("SELECT user_id, username, rig_mode FROM users WHERE LOWER(username) = $1", raw.lower())
+        if not row:
+            await message.answer(
+                f"❌ Игрок <code>@{raw}</code> не найден в базе бота.\n"
+                "Пусть он сначала зайдёт в бота, и попробуй снова:",
+                parse_mode="HTML",
+            )
+            return
+        target_uid, target_uname, cur_mode = row["user_id"], row["username"] or str(row["user_id"]), row["rig_mode"] or "normal"
+    else:
+        async with aiosqlite.connect(DB_PATH) as db:
+            if raw.isdigit():
+                cur = await db.execute("SELECT user_id, username, rig_mode FROM users WHERE user_id = ?", (int(raw),))
+            else:
+                cur = await db.execute("SELECT user_id, username, rig_mode FROM users WHERE LOWER(username) = ?", (raw.lower(),))
+            row = await cur.fetchone()
+        if not row:
+            await message.answer(
+                f"❌ Игрок <code>@{raw}</code> не найден в базе бота.\n"
+                "Пусть он сначала зайдёт в бота, и попробуй снова:",
+                parse_mode="HTML",
+            )
+            return
+        target_uid, target_uname, cur_mode = row[0], row[1] or str(row[0]), row[2] or "normal"
 
-    if not row:
-        await message.answer(
-            f"❌ Игрок <code>@{raw}</code> не найден в базе бота.\n"
-            "Пусть он сначала зайдёт в бота, и попробуй снова:",
-            parse_mode="HTML",
-        )
-        return
-
-    target_uid, target_uname, cur_mode = row[0], row[1] or str(row[0]), row[2] or "normal"
     await state.clear()
-
     kb = InlineKeyboardBuilder()
     kb.button(text="🔥 100% — Всё залетает", callback_data=f"adm:setrig:{target_uid}:win100")
     kb.button(text="📈 +35% к шансу", callback_data=f"adm:setrig:{target_uid}:boost35")
@@ -800,9 +1003,14 @@ async def cb_set_rig(call: CallbackQuery):
         "lose0": "💀 0% — Ничего не залетает",
     }
 
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE users SET rig_mode = ? WHERE user_id = ?", (mode, target_uid))
-        await db.commit()
+    if DATABASE_URL:
+        pool = await get_pg_pool()
+        async with pool.acquire() as conn:
+            await conn.execute("UPDATE users SET rig_mode = $1 WHERE user_id = $2", mode, target_uid)
+    else:
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("UPDATE users SET rig_mode = ? WHERE user_id = ?", (mode, target_uid))
+            await db.commit()
 
     await call.message.edit_text(
         f"✅ <b>Подкрут применён!</b>\n\n"
@@ -829,17 +1037,32 @@ async def success_pay(message: Message):
         base_amount = int(parts[2])
         bonus_pct = int(parts[3]) if len(parts) > 3 else 0
         credited = round(base_amount * (1.0 + bonus_pct / 100.0), 2)
-        async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute(
-                """
-                UPDATE users
-                SET stars = ROUND(stars + ?, 2),
-                    deposited_stars = ROUND(deposited_stars + ?, 2)
-                WHERE user_id = ?
-                """,
-                (credited, base_amount, user_id),
-            )
-            await db.commit()
+        if DATABASE_URL:
+            pool = await get_pg_pool()
+            async with pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    UPDATE users
+                    SET stars = ROUND((stars + $1)::numeric, 2)::double precision,
+                        deposited_stars = ROUND((deposited_stars + $2)::numeric, 2)::double precision
+                    WHERE user_id = $3
+                    """,
+                    credited,
+                    float(base_amount),
+                    user_id,
+                )
+        else:
+            async with aiosqlite.connect(DB_PATH) as db:
+                await db.execute(
+                    """
+                    UPDATE users
+                    SET stars = ROUND(stars + ?, 2),
+                        deposited_stars = ROUND(deposited_stars + ?, 2)
+                    WHERE user_id = ?
+                    """,
+                    (credited, base_amount, user_id),
+                )
+                await db.commit()
         data = await get_user_data(user_id)
         bonus_line = f" (включая +{bonus_pct}% по промокоду V1P)" if bonus_pct > 0 else ""
         await message.answer(
@@ -925,11 +1148,7 @@ APP_HTML = """<!DOCTYPE html>
     white-space: nowrap;
   }
   .logo span { color: #22c55e; }
-  .top-right {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
+  .top-right { display: flex; align-items: center; gap: 6px; }
   .profile-btn {
     background: rgba(255, 255, 255, 0.06);
     border: 1px solid rgba(255, 255, 255, 0.14);
@@ -1050,9 +1269,7 @@ APP_HTML = """<!DOCTYPE html>
     mask: radial-gradient(farthest-side, transparent calc(100% - 20px), #000 calc(100% - 19px));
     transition: background 0.25s ease, box-shadow 0.25s ease;
   }
-  .wheel-ring.has-zone {
-    box-shadow: 0 0 18px rgba(34, 197, 94, 0.35);
-  }
+  .wheel-ring.has-zone { box-shadow: 0 0 18px rgba(34, 197, 94, 0.35); }
   .wheel-backdrop-disc {
     position: absolute;
     inset: 16px;
@@ -1103,11 +1320,7 @@ APP_HTML = """<!DOCTYPE html>
     padding: 8px;
     margin-bottom: 10px;
   }
-  .presets-row {
-    display: grid;
-    grid-template-columns: repeat(7, 1fr);
-    gap: 5px;
-  }
+  .presets-row { display: grid; grid-template-columns: repeat(7, 1fr); gap: 5px; }
   .preset-btn {
     border: 1px solid rgba(255, 255, 255, 0.1);
     background: #141923;
@@ -1120,20 +1333,14 @@ APP_HTML = """<!DOCTYPE html>
     transition: 0.14s;
     text-align: center;
   }
-  .preset-btn:hover:not(:disabled) {
-    border-color: rgba(255, 255, 255, 0.25);
-    color: #e2e8f0;
-  }
+  .preset-btn:hover:not(:disabled) { border-color: rgba(255, 255, 255, 0.25); color: #e2e8f0; }
   .preset-btn.active {
     background: rgba(34, 197, 94, 0.18);
     border-color: #22c55e;
     color: #dcfce7;
     box-shadow: 0 0 12px rgba(34, 197, 94, 0.24);
   }
-  .preset-btn:disabled {
-    opacity: 0.32;
-    cursor: not-allowed;
-  }
+  .preset-btn:disabled { opacity: 0.32; cursor: not-allowed; }
   .preset-hint {
     margin-top: 6px;
     font-size: 10px;
@@ -1142,9 +1349,7 @@ APP_HTML = """<!DOCTYPE html>
     text-align: center;
     min-height: 14px;
   }
-  .preset-hint.warn {
-    color: #f87171;
-  }
+  .preset-hint.warn { color: #f87171; }
 
   .btn-upgrade {
     width: 100%;
@@ -1162,12 +1367,7 @@ APP_HTML = """<!DOCTYPE html>
     margin-bottom: 12px;
     transition: 0.15s;
   }
-  .btn-upgrade:disabled {
-    background: #1b212e;
-    color: #64748b;
-    box-shadow: none;
-    cursor: not-allowed;
-  }
+  .btn-upgrade:disabled { background: #1b212e; color: #64748b; box-shadow: none; cursor: not-allowed; }
 
   .tabs-bar {
     display: grid;
@@ -1190,16 +1390,9 @@ APP_HTML = """<!DOCTYPE html>
     cursor: pointer;
     transition: 0.15s;
   }
-  .tab-btn.active {
-    background: #2563eb;
-    color: #fff;
-  }
+  .tab-btn.active { background: #2563eb; color: #fff; }
 
-  .filter-pills {
-    display: flex;
-    gap: 6px;
-    margin-bottom: 10px;
-  }
+  .filter-pills { display: flex; gap: 6px; margin-bottom: 10px; }
   .f-pill {
     flex: 1;
     border: 1px solid rgba(255, 255, 255, 0.1);
@@ -1211,11 +1404,7 @@ APP_HTML = """<!DOCTYPE html>
     border-radius: 9px;
     cursor: pointer;
   }
-  .f-pill.active {
-    border-color: #fbbf24;
-    color: #fbbf24;
-    background: rgba(251, 191, 36, 0.12);
-  }
+  .f-pill.active { border-color: #fbbf24; color: #fbbf24; background: rgba(251, 191, 36, 0.12); }
 
   .panel {
     background: rgba(18, 23, 35, 0.9);
@@ -1224,11 +1413,7 @@ APP_HTML = """<!DOCTYPE html>
     padding: 12px;
     margin-bottom: 12px;
   }
-  .gifts-grid {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 8px;
-  }
+  .gifts-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
   .gift-card {
     background: #141a26;
     border: 1px solid rgba(255, 255, 255, 0.08);
@@ -1247,17 +1432,9 @@ APP_HTML = """<!DOCTYPE html>
     border-color: rgba(168, 85, 247, 0.35);
     background: radial-gradient(circle at 50% 20%, rgba(168, 85, 247, 0.14), #141a26);
   }
-  .gift-card.selected {
-    border-color: #38bdf8;
-    background: rgba(56, 189, 248, 0.14);
-  }
-  .gift-card.selected-target {
-    border-color: #22c55e;
-    background: rgba(34, 197, 94, 0.14);
-  }
-  .gift-card.invalid-target {
-    opacity: 0.42;
-  }
+  .gift-card.selected { border-color: #38bdf8; background: rgba(56, 189, 248, 0.14); }
+  .gift-card.selected-target { border-color: #22c55e; background: rgba(34, 197, 94, 0.14); }
+  .gift-card.invalid-target { opacity: 0.42; }
   .nft-tag {
     position: absolute;
     top: 4px;
@@ -1281,13 +1458,7 @@ APP_HTML = """<!DOCTYPE html>
     padding: 2px 7px;
     border-radius: 6px;
   }
-  .mini-actions {
-    width: 100%;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    margin-top: 6px;
-  }
+  .mini-actions { width: 100%; display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
   .act-btn {
     width: 100%;
     border: none;
@@ -1809,6 +1980,7 @@ let state = {
   inventory: [],
   referrals: 0,
   dailyCd: 0,
+  lastDailySpin: 0,
   selectedInvIdx: 0,
   selectedTargetId: "cake_50",
   activePresetKey: null,
@@ -1872,6 +2044,8 @@ function saveLocalBackup() {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({
       stars: state.stars,
       depositedStars: state.depositedStars,
+      referrals: state.referrals,
+      lastDailySpin: state.lastDailySpin || 0,
       inventory: state.inventory
     }));
   } catch (e) {}
@@ -1892,30 +2066,39 @@ async function loadState() {
     const uname = encodeURIComponent(tgUser.username || "");
     const r = await fetch(`/api/state?user_id=${tgUser.id}&username=${uname}`);
     const d = await r.json();
-
     const backup = loadLocalBackup();
-    if (d.is_new && backup && (backup.stars > 0 || (backup.inventory && backup.inventory.length > 0))) {
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    if (d.is_new && backup && (backup.stars > 0 || (backup.inventory && backup.inventory.length > 0) || backup.referrals > 0 || backup.lastDailySpin > 0)) {
       state.stars = backup.stars || 0;
       state.depositedStars = backup.depositedStars || 0;
+      state.referrals = backup.referrals || 0;
+      state.lastDailySpin = backup.lastDailySpin || 0;
       state.inventory = backup.inventory || [];
+      state.dailyCd = state.lastDailySpin ? Math.max(0, 86400 - (nowSec - state.lastDailySpin)) : 0;
       await saveState();
     } else {
       state.stars = d.stars || 0;
-      state.depositedStars = d.deposited_stars || 0;
+      state.depositedStars = Math.max(d.deposited_stars || 0, (backup && backup.depositedStars) || 0);
+      state.referrals = Math.max(d.referrals || 0, (backup && backup.referrals) || 0);
+      state.lastDailySpin = Math.max(d.last_daily_spin || 0, (backup && backup.lastDailySpin) || 0);
+      state.dailyCd = state.lastDailySpin ? Math.max(0, 86400 - (nowSec - state.lastDailySpin)) : (d.daily_cd || 0);
       state.inventory = d.inventory || [];
       saveLocalBackup();
     }
 
-    state.referrals = d.referrals || 0;
-    state.dailyCd = d.daily_cd || 0;
     if (state.selectedInvIdx >= state.inventory.length) state.selectedInvIdx = 0;
     autoFixTargetIfNeeded();
     refreshAll();
   } catch (e) {
     const backup = loadLocalBackup();
+    const nowSec = Math.floor(Date.now() / 1000);
     if (backup) {
       state.stars = backup.stars || 0;
       state.depositedStars = backup.depositedStars || 0;
+      state.referrals = backup.referrals || 0;
+      state.lastDailySpin = backup.lastDailySpin || 0;
+      state.dailyCd = state.lastDailySpin ? Math.max(0, 86400 - (nowSec - state.lastDailySpin)) : 0;
       state.inventory = backup.inventory || [];
     }
     refreshAll();
@@ -1937,8 +2120,8 @@ async function saveState(dailyUsed = false, addedDeposit = 0) {
       })
     });
     const d = await res.json();
-    if (typeof d.referrals === "number") state.referrals = d.referrals;
-    if (typeof d.deposited_stars === "number") state.depositedStars = d.deposited_stars;
+    if (typeof d.referrals === "number") state.referrals = Math.max(d.referrals, state.referrals || 0);
+    if (typeof d.deposited_stars === "number") state.depositedStars = Math.max(d.deposited_stars, state.depositedStars || 0);
     if (typeof d.stars === "number") state.stars = d.stars;
     saveLocalBackup();
     updateSlotsAndWheel();
@@ -2180,7 +2363,6 @@ function updateWithdrawBanner() {
   }
 }
 
-// Зелёная полоска внизу = зона залёта (0° — самый низ кольца, где стоит стрелка)
 function renderBottomArc(chancePct) {
   const ring = document.getElementById("wheelRing");
   if (!ring || chancePct <= 0) {
@@ -2487,7 +2669,6 @@ function sellGift(idx) {
   saveState();
 }
 
-// Стрелка внизу (0°). Если isWin — стрелка останавливается в зелёной полоске внизу.
 async function runUpgrade() {
   if (state.spinning || state.upgradingLock || state.presetImpossible) return;
   const invItem = getSelectedInvItem();
@@ -2637,8 +2818,10 @@ function spinDailyBonus() {
 
   const weightedPool = [1, 1, 1, 2, 2, 2, 4, 4, 8];
   const wonStars = weightedPool[Math.floor(Math.random() * weightedPool.length)];
+  const nowSec = Math.floor(Date.now() / 1000);
 
   state.dailySpinning = true;
+  state.lastDailySpin = nowSec;
   state.dailyCd = 86400;
   const btn = document.getElementById("dailySpinBtn");
   btn.disabled = true;
@@ -2717,45 +2900,78 @@ async def api_get_state(request):
 async def api_set_state(request):
     body = await request.json()
     uid = int(body.get("user_id", 0))
-    stars = float(body.get("stars", 0))
+    stars = round(float(body.get("stars", 0)), 2)
     inv = json.dumps(body.get("inventory", []))
     daily_used = bool(body.get("daily_used", False))
-    added_deposit = max(0.0, float(body.get("added_deposit", 0) or 0))
+    added_deposit = round(max(0.0, float(body.get("added_deposit", 0) or 0)), 2)
     now_ts = int(time.time())
 
     await get_user_data(uid)
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            """
-            UPDATE users
-            SET stars = ?,
-                inventory = ?,
-                deposited_stars = ROUND(deposited_stars + ?, 2),
-                last_seen = ?
-            WHERE user_id = ?
-            """,
-            (round(stars, 2), inv, round(added_deposit, 2), now_ts, uid),
-        )
-        if daily_used:
-            await db.execute(
-                "UPDATE users SET last_daily_spin = ? WHERE user_id = ?",
-                (now_ts, uid),
+
+    if DATABASE_URL:
+        pool = await get_pg_pool()
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE users
+                SET stars = $1,
+                    inventory = $2,
+                    deposited_stars = ROUND((deposited_stars + $3)::numeric, 2)::double precision,
+                    last_seen = $4
+                WHERE user_id = $5
+                """,
+                stars,
+                inv,
+                added_deposit,
+                now_ts,
+                uid,
             )
-            cur = await db.execute("SELECT referrer_id, ref_counted FROM users WHERE user_id = ?", (uid,))
-            ref_row = await cur.fetchone()
-            if ref_row and ref_row[0] is not None and int(ref_row[1] or 0) == 0:
-                ref_uid = int(ref_row[0])
-                await db.execute("UPDATE users SET ref_counted = 1 WHERE user_id = ?", (uid,))
-                await db.execute(
-                    """
-                    UPDATE users
-                    SET referrals_count = referrals_count + 1,
-                        stars = ROUND(stars + ?, 2)
-                    WHERE user_id = ?
-                    """,
-                    (REF_SPIN_BONUS_STARS, ref_uid),
-                )
-        await db.commit()
+            if daily_used:
+                await conn.execute("UPDATE users SET last_daily_spin = $1 WHERE user_id = $2", now_ts, uid)
+                ref_row = await conn.fetchrow("SELECT referrer_id, ref_counted FROM users WHERE user_id = $1", uid)
+                if ref_row and ref_row["referrer_id"] is not None and int(ref_row["ref_counted"] or 0) == 0:
+                    ref_uid = int(ref_row["referrer_id"])
+                    await conn.execute("UPDATE users SET ref_counted = 1 WHERE user_id = $1", uid)
+                    await conn.execute(
+                        """
+                        UPDATE users
+                        SET referrals_count = referrals_count + 1,
+                            stars = ROUND((stars + $1)::numeric, 2)::double precision
+                        WHERE user_id = $2
+                        """,
+                        REF_SPIN_BONUS_STARS,
+                        ref_uid,
+                    )
+    else:
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                """
+                UPDATE users
+                SET stars = ?,
+                    inventory = ?,
+                    deposited_stars = ROUND(deposited_stars + ?, 2),
+                    last_seen = ?
+                WHERE user_id = ?
+                """,
+                (stars, inv, added_deposit, now_ts, uid),
+            )
+            if daily_used:
+                await db.execute("UPDATE users SET last_daily_spin = ? WHERE user_id = ?", (now_ts, uid))
+                cur = await db.execute("SELECT referrer_id, ref_counted FROM users WHERE user_id = ?", (uid,))
+                ref_row = await cur.fetchone()
+                if ref_row and ref_row[0] is not None and int(ref_row[1] or 0) == 0:
+                    ref_uid = int(ref_row[0])
+                    await db.execute("UPDATE users SET ref_counted = 1 WHERE user_id = ?", (uid,))
+                    await db.execute(
+                        """
+                        UPDATE users
+                        SET referrals_count = referrals_count + 1,
+                            stars = ROUND(stars + ?, 2)
+                        WHERE user_id = ?
+                        """,
+                        (REF_SPIN_BONUS_STARS, ref_uid),
+                    )
+            await db.commit()
 
     updated = await get_user_data(uid)
     return web.json_response({
@@ -2811,9 +3027,15 @@ async def api_upgrade(request):
     if is_win:
         inv.insert(0, target_item)
 
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE users SET inventory = ?, last_seen = ? WHERE user_id = ?", (json.dumps(inv), int(time.time()), uid))
-        await db.commit()
+    now_ts = int(time.time())
+    if DATABASE_URL:
+        pool = await get_pg_pool()
+        async with pool.acquire() as conn:
+            await conn.execute("UPDATE users SET inventory = $1, last_seen = $2 WHERE user_id = $3", json.dumps(inv), now_ts, uid)
+    else:
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("UPDATE users SET inventory = ?, last_seen = ? WHERE user_id = ?", (json.dumps(inv), now_ts, uid))
+            await db.commit()
 
     return web.json_response({"ok": True, "win": is_win, "inventory": inv})
 
@@ -2826,6 +3048,39 @@ async def api_promo(request):
         return web.json_response({"ok": False, "error": "Некорректный промокод"})
 
     await get_user_data(uid)
+    now_ts = int(time.time())
+
+    if DATABASE_URL:
+        pool = await get_pg_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT reward, max_uses, used_count FROM promocodes WHERE code = $1", code)
+            if not row:
+                return web.json_response({"ok": False, "error": "Такого промокода нет"})
+
+            reward, max_uses, used_count = float(row["reward"]), int(row["max_uses"]), int(row["used_count"])
+            if max_uses != -1 and used_count >= max_uses:
+                return web.json_response({"ok": False, "error": "Лимит активаций исчерпан"})
+
+            already = await conn.fetchval("SELECT 1 FROM promo_activations WHERE user_id = $1 AND code = $2", uid, code)
+            if already:
+                return web.json_response({"ok": False, "error": "Ты уже активировал этот код"})
+
+            await conn.execute("INSERT INTO promo_activations (user_id, code) VALUES ($1, $2)", uid, code)
+            await conn.execute("UPDATE promocodes SET used_count = used_count + 1 WHERE code = $1", code)
+            await conn.execute(
+                """
+                UPDATE users
+                SET stars = ROUND((stars + $1)::numeric, 2)::double precision, last_seen = $2
+                WHERE user_id = $3
+                """,
+                reward,
+                now_ts,
+                uid,
+            )
+            new_stars_raw = await conn.fetchval("SELECT stars FROM users WHERE user_id = $1", uid)
+            new_stars = round(float(new_stars_raw or 0), 2)
+        return web.json_response({"ok": True, "reward": reward, "stars": new_stars})
+
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute("SELECT reward, max_uses, used_count FROM promocodes WHERE code = ?", (code,))
         row = await cur.fetchone()
@@ -2842,7 +3097,7 @@ async def api_promo(request):
 
         await db.execute("INSERT INTO promo_activations (user_id, code) VALUES (?, ?)", (uid, code))
         await db.execute("UPDATE promocodes SET used_count = used_count + 1 WHERE code = ?", (code,))
-        await db.execute("UPDATE users SET stars = ROUND(stars + ?, 2), last_seen = ? WHERE user_id = ?", (reward, int(time.time()), uid))
+        await db.execute("UPDATE users SET stars = ROUND(stars + ?, 2), last_seen = ? WHERE user_id = ?", (reward, now_ts, uid))
         await db.commit()
 
         cur3 = await db.execute("SELECT stars FROM users WHERE user_id = ?", (uid,))
@@ -2933,9 +3188,14 @@ async def api_withdraw(request):
         })
 
     inv.pop(inv_idx)
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE users SET inventory = ? WHERE user_id = ?", (json.dumps(inv), uid))
-        await db.commit()
+    if DATABASE_URL:
+        pool = await get_pg_pool()
+        async with pool.acquire() as conn:
+            await conn.execute("UPDATE users SET inventory = $1 WHERE user_id = $2", json.dumps(inv), uid)
+    else:
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("UPDATE users SET inventory = ? WHERE user_id = ?", (json.dumps(inv), uid))
+            await db.commit()
 
     try:
         await bot.send_message(
