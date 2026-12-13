@@ -1,5 +1,8 @@
 """Persistent PostgreSQL backend. SQLite remains available for local offline tests."""
 import os
+import logging
+import time
+from threading import Lock
 from decimal import Decimal
 from pathlib import Path
 
@@ -56,28 +59,60 @@ class Postgres:
         return self.conn.execute(sql.replace("?", "%s"), args or None)
 
 
-def connect(url):
-    import psycopg
+def connection_options(url):
     from psycopg.conninfo import conninfo_to_dict
     options = conninfo_to_dict(url)
     if options.get("host") not in ("127.0.0.1", "::1", "localhost"):
         if options.get("sslmode") not in ("verify-ca", "verify-full"):
             options["sslmode"] = "require"
     options["connect_timeout"] = "8"
-    return psycopg.connect(**options, prepare_threshold=None, row_factory=row_factory)
+    return dict(options, prepare_threshold=None, row_factory=row_factory)
+
+
+def connect(url):
+    import psycopg
+    return psycopg.connect(**connection_options(url))
+
+
+_pool_lock = Lock()
+_pool = None
+_pool_target = None
+
+
+def pool_for(target):
+    from psycopg_pool import ConnectionPool
+    global _pool, _pool_target
+    with _pool_lock:
+        if _pool is None:
+            _pool = ConnectionPool(kwargs=connection_options(target), min_size=1,
+                                   max_size=4, timeout=8, max_idle=90, open=True,
+                                   check=ConnectionPool.check_connection)
+            _pool_target = target
+        if target != _pool_target:
+            raise RuntimeError("Database target changed during runtime")
+        return _pool
 
 
 def transaction(target, action, *args):
     if not is_pg(target):
         return game.transaction(target, action, *args)
-    with connect(target) as conn:
+    start = time.monotonic()
+    # Only the single-DB Render service pools connections. Keep CLI tools isolated.
+    source = pool_for(target).connection() if os.getenv("RENDER") else connect(target)
+    with source as conn:
         db = Postgres(conn)
-        db.execute("SET LOCAL lock_timeout = '8s'")
-        db.execute("SET LOCAL statement_timeout = '20s'")
-        # Equivalent to SQLite BEGIN IMMEDIATE across workers, including stock and referrals.
-        db.execute("SELECT pg_advisory_xact_lock(761029303)")
-        db.execute(f"SET LOCAL search_path TO {schema_name()}, pg_catalog")
-        return action(db, *args)
+        # One round trip for setup. SET LOCAL and the lock expire at commit/rollback.
+        db.execute(f"""SET LOCAL lock_timeout = '8s';
+            SET LOCAL statement_timeout = '20s';
+            SET LOCAL search_path TO {schema_name()}, pg_catalog;
+            SELECT pg_advisory_xact_lock(761029303)""")
+        ready = time.monotonic()
+        result = action(db, *args)
+    elapsed = time.monotonic() - start
+    if elapsed > 0.25:
+        logging.info("DB %s total_ms=%.0f setup_ms=%.0f", action.__name__,
+                     elapsed * 1000, (ready - start) * 1000)
+    return result
 
 
 def create_schema(db, seed=True):
