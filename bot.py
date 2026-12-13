@@ -35,6 +35,7 @@ GITHUB_DB_PATH = os.getenv("GITHUB_DB_PATH", "backups/upgrader.db").strip()
 
 WITHDRAW_MIN_REFERRALS = 4
 WITHDRAW_MIN_DEPOSIT = 25.0
+REF_JOIN_BONUS_STARS = 0.0
 REF_SPIN_BONUS_STARS = 15.0
 EXTRA_CASE_REWARD_STARS = 10.0
 
@@ -51,7 +52,7 @@ FREE_CASE_REWARDS = [
     {"type": "gift", "stars": 0, "label": "МИШКА 15 ⭐️", "id": "bear_15", "name": "МИШКА", "price": 15, "isNft": False, "emoji": "🧸", "img": "", "weight": 18},
     {"type": "gift", "stars": 0, "label": "ПОДАРОК 25 ⭐️", "id": "box_25", "name": "ПОДАРОК", "price": 25, "isNft": False, "emoji": "🎁", "img": "", "weight": 10},
     {"type": "stars", "stars": 50, "label": "+50 ⭐️", "name": "50 ЗВЁЗД", "price": 50, "isNft": False, "emoji": "💫", "img": "", "weight": 5},
-    {"type": "gift", "stars": 0, "label": "B-DAY CANDLE", "id": "bdaycandle", "name": "B-DAY CANDLE", "price": 1500, "isNft": True, "emoji": "🕯️", "img": "https://fragments.tools/gifts/bdaycandle/thumb.webp", "weight": 2},
+    {"type": "gift", "stars": 0, "label": "B-DAY CANDLE", "id": "bdaycandle", "name": "B-DAY CANDLE", "price": 379, "isNft": True, "emoji": "🕯️", "img": "https://fragments.tools/gifts/bdaycandle/thumb.webp", "weight": 2},
 ]
 
 INITIAL_PROMOS = [
@@ -172,8 +173,17 @@ async def init_db():
                 referrals_count INTEGER NOT NULL DEFAULT 0,
                 last_daily_spin INTEGER NOT NULL DEFAULT 0,
                 rig_mode TEXT NOT NULL DEFAULT 'normal',
-                free_case_credits INTEGER NOT NULL DEFAULT 1,
+                free_case_credits INTEGER NOT NULL DEFAULT 0,
                 dop_progress INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS referral_links_used (
+                invited_user_id INTEGER PRIMARY KEY,
+                referrer_id INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
             )
             """
         )
@@ -205,7 +215,7 @@ async def init_db():
             "ALTER TABLE users ADD COLUMN referrals_count INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE users ADD COLUMN last_daily_spin INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE users ADD COLUMN rig_mode TEXT NOT NULL DEFAULT 'normal'",
-            "ALTER TABLE users ADD COLUMN free_case_credits INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE users ADD COLUMN free_case_credits INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE users ADD COLUMN dop_progress INTEGER NOT NULL DEFAULT 0",
         ]:
             try:
@@ -235,13 +245,19 @@ async def get_user_data(user_id: int, username: str = "", ref_id: int | None = N
         )
         row = await cur.fetchone()
         if not row:
-            valid_ref = ref_id if (ref_id and ref_id != user_id) else None
-            if valid_ref:
-                ref_cur = await db.execute("SELECT 1 FROM users WHERE user_id = ?", (valid_ref,))
-                if not await ref_cur.fetchone():
-                    valid_ref = None
+            # Проверяем, не использовал ли этот user_id уже какую-либо реферальную ссылку ранее
+            used_cur = await db.execute(
+                "SELECT referrer_id FROM referral_links_used WHERE invited_user_id = ?",
+                (user_id,),
+            )
+            used_row = await used_cur.fetchone()
 
-            start_credits = 2 if valid_ref else 1
+            valid_ref = None
+            if not used_row and ref_id and ref_id != user_id:
+                ref_cur = await db.execute("SELECT 1 FROM users WHERE user_id = ?", (ref_id,))
+                if await ref_cur.fetchone():
+                    valid_ref = ref_id
+
             await db.execute(
                 """
                 INSERT INTO users (
@@ -249,20 +265,31 @@ async def get_user_data(user_id: int, username: str = "", ref_id: int | None = N
                     referrer_id, ref_counted, referrals_count, last_daily_spin, rig_mode,
                     free_case_credits, dop_progress
                 )
-                VALUES (?, ?, 0, 0, '[]', ?, 0, 0, 0, 'normal', ?, 25)
+                VALUES (?, ?, 0, 0, '[]', ?, 0, 0, 0, 'normal', 0, 0)
                 """,
-                (user_id, clean_uname, valid_ref, start_credits),
+                (user_id, clean_uname, valid_ref),
             )
+
             if valid_ref:
                 await db.execute(
                     """
+                    INSERT OR IGNORE INTO referral_links_used (invited_user_id, referrer_id, created_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    (user_id, valid_ref, int(time.time())),
+                )
+                await db.execute(
+                    """
                     UPDATE users
-                    SET free_case_credits = free_case_credits + 1,
+                    SET referrals_count = referrals_count + 1,
+                        stars = ROUND(stars + ?, 2),
+                        free_case_credits = free_case_credits + 1,
                         dop_progress = MIN(100, dop_progress + 25)
                     WHERE user_id = ?
                     """,
-                    (valid_ref,),
+                    (REF_JOIN_BONUS_STARS, valid_ref),
                 )
+
             await db.commit()
             return {
                 "is_new": True,
@@ -273,10 +300,11 @@ async def get_user_data(user_id: int, username: str = "", ref_id: int | None = N
                 "ref_pending_spin": bool(valid_ref),
                 "daily_cd": 0,
                 "rig_mode": "normal",
-                "free_case_credits": start_credits,
-                "dop_progress": 25,
+                "free_case_credits": 0,
+                "dop_progress": 0,
             }
 
+        # Существующий пользователь никогда не может привязать новый referrer_id по другой рефералке
         if clean_uname and clean_uname != (row[5] or ""):
             await db.execute("UPDATE users SET username = ? WHERE user_id = ?", (clean_uname, user_id))
             await db.commit()
@@ -289,7 +317,7 @@ async def get_user_data(user_id: int, username: str = "", ref_id: int | None = N
         daily_cd = max(0, 86400 - (now - int(row[3] or 0)))
         has_referrer = row[7] is not None
         ref_counted = int(row[8] or 0) == 1
-        credits = max(0, int(row[9] if row[9] is not None else 1))
+        credits = max(0, int(row[9] if row[9] is not None else 0))
         dop_prog = max(0, min(100, int(row[10] if row[10] is not None else 0)))
 
         return {
@@ -297,10 +325,10 @@ async def get_user_data(user_id: int, username: str = "", ref_id: int | None = N
             "stars": round(float(row[0]), 2),
             "inventory": inv,
             "referrals": int(row[2] or 0),
+            "ref_pending_spin": bool(has_referrer and not ref_counted),
             "daily_cd": daily_cd,
             "rig_mode": row[4] or "normal",
             "deposited_stars": round(float(row[6] or 0), 2),
-            "ref_pending_spin": bool(has_referrer and not ref_counted),
             "free_case_credits": credits,
             "dop_progress": dop_prog,
         }
@@ -340,8 +368,8 @@ async def cmd_start(message: Message, command: CommandObject):
     kb.button(text="⚡ Открыть UpgraderGift App", web_app=WebAppInfo(url=WEBAPP_URL))
     await message.answer(
         "⚡ <b>UpgraderGift — Апгрейдер Подарков!</b>\n\n"
-        "• Покупай подарки в магазине и улучшай их\n"
-        "• Бесплатный кейс открывается после промокода или реф. ссылки\n"
+        "• Покупай подарки в магазине и улучшай их до NFT\n"
+        "• Бесплатный кейс выдаётся за приглашение друзей по реферальной ссылке\n"
         "• Активируй промокоды и крути ежедневный барабан в Профиле",
         parse_mode="HTML",
         reply_markup=kb.as_markup(),
@@ -997,7 +1025,7 @@ APP_HTML = """<!DOCTYPE html>
     pointer-events: none;
     z-index: 4;
   }
-  .scale-top { top: 8px; left: 50%; transform: translateX(-50%); }
+  .scale-top { top: 24px; left: 50%; transform: translateX(-50%); }
   .scale-left { left: 9px; top: 50%; transform: translateY(-50%); }
   .scale-right { right: 9px; top: 50%; transform: translateY(-50%); }
 
@@ -1040,16 +1068,16 @@ APP_HTML = """<!DOCTYPE html>
     transform: rotate(0deg);
     pointer-events: none;
   }
-  .bottom-pointer {
+  .top-pointer {
     position: absolute;
-    bottom: -3px;
+    top: -3px;
     left: 50%;
     transform: translateX(-50%);
     width: 0;
     height: 0;
     border-left: 8px solid transparent;
     border-right: 8px solid transparent;
-    border-bottom: 18px solid #fbbf24;
+    border-top: 18px solid #fbbf24;
     filter: drop-shadow(0 0 8px rgba(251, 191, 36, 0.85));
   }
 
@@ -1088,7 +1116,7 @@ APP_HTML = """<!DOCTYPE html>
     box-shadow: 0 0 12px rgba(163, 230, 53, 0.2);
   }
   .preset-btn:disabled {
-    opacity: 0.32;
+    opacity: 0.28;
     cursor: not-allowed;
   }
   .preset-hint {
@@ -1098,9 +1126,6 @@ APP_HTML = """<!DOCTYPE html>
     color: #94a3b8;
     text-align: center;
     min-height: 14px;
-  }
-  .preset-hint.warn {
-    color: #f87171;
   }
 
   .btn-upgrade {
@@ -1286,7 +1311,6 @@ APP_HTML = """<!DOCTYPE html>
     cursor: pointer;
   }
 
-  /* Зелёная полоска допа внизу */
   .dop-bar-card {
     background: rgba(18, 23, 35, 0.94);
     border: 1px solid rgba(163, 230, 53, 0.25);
@@ -1674,7 +1698,7 @@ APP_HTML = """<!DOCTYPE html>
       <div class="wheel-backdrop-disc"></div>
       <div class="wheel-ring" id="wheelRing"></div>
       <div class="arrow-rotor" id="arrowRotor">
-        <div class="bottom-pointer"></div>
+        <div class="top-pointer"></div>
       </div>
       <div class="wheel-inner">
         <div style="font-size:26px;font-weight:900;color:#a3e635;" id="chanceText">0.00%</div>
@@ -1697,13 +1721,13 @@ APP_HTML = """<!DOCTYPE html>
 
     <button class="btn-upgrade" id="upgBtn" onclick="runUpgrade()" disabled>⚡ ВЫБЕРИ ПРЕДМЕТ И ЦЕЛЬ</button>
 
-    <div class="panel" id="freeCasePanel">
+    <div class="panel" id="freeCasePanel" style="display:none;">
       <div style="display:flex;justify-content:space-between;align-items:center;">
-        <span style="font-size:13px;font-weight:900;">🎁 БЕСПЛАТНЫЙ КЕЙС</span>
-        <span style="font-size:10px;font-weight:900;color:#a3e635;" id="freeCaseCreditsBadge">ДОСТУПНО: 1</span>
+        <span style="font-size:13px;font-weight:900;">🎁 БЕСПЛАТНЫЙ КЕЙС ЗА РЕФЕРАЛКУ</span>
+        <span style="font-size:10px;font-weight:900;color:#a3e635;" id="freeCaseCreditsBadge">ДОСТУПНО: 0</span>
       </div>
       <div style="font-size:11px;color:#94a3b8;margin-top:3px;">
-        После открытия пропадает. Повторить можно только после активации промокода или по реф. ссылке.
+        Выдаётся только за приглашённых по реферальной ссылке. Один человек не может засчитаться дважды.
       </div>
       <button class="btn-upgrade" id="freeCaseBtn" style="margin-top:8px;margin-bottom:0;" onclick="openFreeCase()">🎁 ОТКРЫТЬ БЕСПЛАТНЫЙ КЕЙС</button>
     </div>
@@ -1733,7 +1757,7 @@ APP_HTML = """<!DOCTYPE html>
         <div class="dop-fill" id="dopFillBar"></div>
       </div>
       <div class="dop-footer">
-        <span id="dopInfoText">Растёт за промокоды, рефералов и пополнения</span>
+        <span id="dopInfoText">Растёт за рефералов и пополнения</span>
         <button class="dop-claim-btn" id="dopClaimBtn" onclick="claimDopBonus()" disabled>ЗАБРАТЬ +10 ⭐️</button>
       </div>
     </div>
@@ -1764,10 +1788,10 @@ APP_HTML = """<!DOCTYPE html>
       </div>
 
       <div class="req-banner" id="withdrawReqBanner">
-        📤 <b>Для вывода подарка нужно:</b> пригласить <b>4 друзей</b> (с прокрученным фри-спином) и пополнить баланс на <b>25 ⭐️</b>.
+        📤 <b>Для вывода подарка нужно:</b> пригласить <b>4 уникальных друзей</b> и пополнить баланс на <b>25 ⭐️</b>.
       </div>
 
-      <div style="font-size:11px;font-weight:900;color:#cbd5e1;margin-top:4px;">🎟 ВВЕСТИ ПРОМОКОД (+ЗВЁЗДЫ И +1 БЕСПЛАТНЫЙ КЕЙС):</div>
+      <div style="font-size:11px;font-weight:900;color:#cbd5e1;margin-top:4px;">🎟 ВВЕСТИ ПРОМОКОД (+ЗВЁЗДЫ):</div>
       <div class="promo-row">
         <input type="text" class="clean-input" id="promoCodeInput" placeholder="Например: WINTER15">
         <button class="promo-btn" onclick="activatePromo()">АКТИВИРОВАТЬ</button>
@@ -1823,7 +1847,7 @@ tg.expand();
 
 const tgUser = tg.initDataUnsafe?.user || { id: 999999, first_name: "Игрок", username: "" };
 const refUrl = `https://t.me/UpgraderGiftGame_bot?start=ref_${tgUser.id}`;
-const STORAGE_KEY = `upg_backup_${tgUser.id}`;
+const STORAGE_KEY = `upg_v2_${tgUser.id}`;
 
 document.getElementById("profFullName").innerText = [tgUser.first_name, tgUser.last_name].filter(Boolean).join(" ") || "Игрок";
 document.getElementById("profUsername").innerText = tgUser.username ? `@${tgUser.username}` : "Без юзернейма";
@@ -1855,24 +1879,47 @@ const STANDARD_GIFTS = [
 ];
 
 const NFT_GIFTS = [
-  { id: "bdaycandle", name: "B-DAY CANDLE", price: 1500, isNft: true, emoji: "🕯️", img: giftImg("bdaycandle") },
-  { id: "lolpop", name: "LOL POP", price: 1800, isNft: true, emoji: "🍭", img: giftImg("lolpop") },
-  { id: "homemadecake", name: "HOMEMADE CAKE", price: 2200, isNft: true, emoji: "🧁", img: giftImg("homemadecake") },
+  { id: "bdaycandle", name: "B-DAY CANDLE", price: 379, isNft: true, emoji: "🕯️", img: giftImg("bdaycandle") },
+  { id: "happybrownie", name: "HAPPY BROWNIE", price: 420, isNft: true, emoji: "🍫", img: giftImg("happybrownie") },
+  { id: "lolpop", name: "LOL POP", price: 480, isNft: true, emoji: "🍭", img: giftImg("lolpop") },
+  { id: "gingercookie", name: "GINGER COOKIE", price: 540, isNft: true, emoji: "🍪", img: giftImg("gingercookie") },
+  { id: "homemadecake", name: "HOMEMADE CAKE", price: 620, isNft: true, emoji: "🧁", img: giftImg("homemadecake") },
+  { id: "lunar_snake", name: "LUNAR SNAKE", price: 690, isNft: true, emoji: "🐍", img: giftImg("lunarsnake") },
+  { id: "eternalcandle", name: "ETERNAL CANDLE", price: 780, isNft: true, emoji: "🕯️", img: giftImg("eternalcandle") },
+  { id: "faithamulet", name: "FAITH AMULET", price: 860, isNft: true, emoji: "🧿", img: giftImg("faithamulet") },
+  { id: "deskcalendar", name: "DESK CALENDAR", price: 950, isNft: true, emoji: "📅", img: giftImg("deskcalendar") },
+  { id: "party_sparkler", name: "PARTY SPARKLER", price: 1050, isNft: true, emoji: "✨", img: giftImg("partysparkler") },
+  { id: "evileye", name: "EVIL EYE", price: 1180, isNft: true, emoji: "👁️", img: giftImg("evileye") },
+  { id: "hangingstar", name: "HANGING STAR", price: 1320, isNft: true, emoji: "⭐", img: giftImg("hangingstar") },
+  { id: "jinglebells", name: "JINGLE BELLS", price: 1480, isNft: true, emoji: "🔔", img: giftImg("jinglebells") },
+  { id: "spicedwine", name: "SPICED WINE", price: 1650, isNft: true, emoji: "🍷", img: giftImg("spicedwine") },
+  { id: "cookieheart", name: "COOKIE HEART", price: 1850, isNft: true, emoji: "🤎", img: giftImg("cookieheart") },
+  { id: "winterwreath", name: "WINTER WREATH", price: 2100, isNft: true, emoji: "🎄", img: giftImg("winterwreath") },
+  { id: "starnotepad", name: "STAR NOTEPAD", price: 2400, isNft: true, emoji: "📓", img: giftImg("starnotepad") },
   { id: "chillflame", name: "CHILL FLAME", price: 2800, isNft: true, emoji: "🔥", img: giftImg("chillflame") },
+  { id: "witchhat", name: "WITCH HAT", price: 3150, isNft: true, emoji: "🧙", img: giftImg("witchhat") },
   { id: "hexpot", name: "HEX POT", price: 3500, isNft: true, emoji: "🧪", img: giftImg("hexpot") },
   { id: "candy_cane", name: "CANDY CANE", price: 4200, isNft: true, emoji: "🍬", img: giftImg("candycane") },
   { id: "santa_hat", name: "SANTA HAT", price: 4800, isNft: true, emoji: "🎅", img: giftImg("santahat") },
   { id: "jack_in_box", name: "JACK IN BOX", price: 5500, isNft: true, emoji: "🃏", img: giftImg("jackinthebox") },
+  { id: "eternalrose", name: "ETERNAL ROSE", price: 6000, isNft: true, emoji: "🥀", img: giftImg("eternalrose") },
   { id: "trappedheart", name: "TRAPPED HEART", price: 6500, isNft: true, emoji: "💘", img: giftImg("trappedheart") },
   { id: "jester_hat", name: "JESTER HAT", price: 7800, isNft: true, emoji: "🎩", img: giftImg("jesterhat") },
+  { id: "recordplayer", name: "RECORD PLAYER", price: 8600, isNft: true, emoji: "📻", img: giftImg("recordplayer") },
   { id: "electricskull", name: "ELECTRIC SKULL", price: 9500, isNft: true, emoji: "💀", img: giftImg("electricskull") },
+  { id: "voodoodoll", name: "VOODOO DOLL", price: 11000, isNft: true, emoji: "🪡", img: giftImg("voodoodoll") },
   { id: "light_sword", name: "LIGHT SWORD", price: 12500, isNft: true, emoji: "⚔️", img: giftImg("lightsword") },
+  { id: "crystalball", name: "CRYSTAL BALL", price: 14200, isNft: true, emoji: "🔮", img: giftImg("crystalball") },
   { id: "kissedfrog", name: "KISSED FROG", price: 16000, isNft: true, emoji: "🐸", img: giftImg("kissedfrog") },
   { id: "snoop_dogg", name: "SNOOP DOGG", price: 20000, isNft: true, emoji: "🐶", img: giftImg("snoopdogg") },
-  { id: "iongem", name: "ION GEM", price: 24000, isNft: true, emoji: "🔮", img: giftImg("iongem") },
+  { id: "iongem", name: "ION GEM", price: 24000, isNft: true, emoji: "💎", img: giftImg("iongem") },
+  { id: "swisswatch", name: "SWISS WATCH", price: 28000, isNft: true, emoji: "⌚", img: giftImg("swisswatch") },
+  { id: "magicpotion", name: "MAGIC POTION", price: 33000, isNft: true, emoji: "⚗️", img: giftImg("magicpotion") },
   { id: "scaredcat", name: "SCARED CAT", price: 38000, isNft: true, emoji: "🐈‍⬛", img: giftImg("scaredcat") },
+  { id: "signetring", name: "SIGNET RING", price: 45000, isNft: true, emoji: "💍", img: giftImg("signetring") },
   { id: "preciouspeach", name: "PRECIOUS PEACH", price: 55000, isNft: true, emoji: "🍑", img: giftImg("preciouspeach") },
   { id: "durovscap", name: "DUROV'S CAP", price: 70000, isNft: true, emoji: "🧢", img: giftImg("durovscap") },
+  { id: "heartlocket", name: "HEART LOCKET", price: 82000, isNft: true, emoji: "💖", img: giftImg("heartlocket") },
   { id: "plushpepe", name: "PLUSH PEPE", price: 95000, isNft: true, emoji: "🐸", img: giftImg("plushpepe") }
 ];
 
@@ -1894,13 +1941,12 @@ let state = {
   inventory: [],
   referrals: 0,
   dailyCd: 0,
-  freeCaseCredits: 1,
+  freeCaseCredits: 0,
   freeCaseOpening: false,
   dopProgress: 0,
   selectedInvIdx: 0,
   selectedTargetId: "cake_50",
   activePresetKey: null,
-  presetImpossible: false,
   activeTab: "inv",
   subFilter: "all",
   spinning: false,
@@ -1967,53 +2013,25 @@ function saveLocalBackup() {
   } catch (e) {}
 }
 
-function loadLocalBackup() {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return null;
-    return JSON.parse(raw);
-  } catch (e) {
-    return null;
-  }
-}
-
 async function loadState() {
   try {
     const uname = encodeURIComponent(tgUser.username || "");
     const r = await fetch(`/api/state?user_id=${tgUser.id}&username=${uname}`);
     const d = await r.json();
 
-    const backup = loadLocalBackup();
-    if (d.is_new && backup && (backup.stars > 0 || (backup.inventory && backup.inventory.length > 0))) {
-      state.stars = backup.stars || 0;
-      state.depositedStars = backup.depositedStars || 0;
-      state.inventory = backup.inventory || [];
-      state.freeCaseCredits = typeof backup.freeCaseCredits === "number" ? backup.freeCaseCredits : 1;
-      state.dopProgress = typeof backup.dopProgress === "number" ? backup.dopProgress : 0;
-      await saveState();
-    } else {
-      state.stars = d.stars || 0;
-      state.depositedStars = d.deposited_stars || 0;
-      state.inventory = d.inventory || [];
-      state.freeCaseCredits = typeof d.free_case_credits === "number" ? d.free_case_credits : 0;
-      state.dopProgress = typeof d.dop_progress === "number" ? d.dop_progress : 0;
-      saveLocalBackup();
-    }
-
+    state.stars = d.stars || 0;
+    state.depositedStars = d.deposited_stars || 0;
+    state.inventory = d.inventory || [];
     state.referrals = d.referrals || 0;
     state.dailyCd = d.daily_cd || 0;
+    state.freeCaseCredits = typeof d.free_case_credits === "number" ? d.free_case_credits : 0;
+    state.dopProgress = typeof d.dop_progress === "number" ? d.dop_progress : 0;
+
     if (state.selectedInvIdx >= state.inventory.length) state.selectedInvIdx = 0;
     autoFixTargetIfNeeded();
+    saveLocalBackup();
     refreshAll();
   } catch (e) {
-    const backup = loadLocalBackup();
-    if (backup) {
-      state.stars = backup.stars || 0;
-      state.depositedStars = backup.depositedStars || 0;
-      state.inventory = backup.inventory || [];
-      state.freeCaseCredits = typeof backup.freeCaseCredits === "number" ? backup.freeCaseCredits : 0;
-      state.dopProgress = typeof backup.dopProgress === "number" ? backup.dopProgress : 0;
-    }
     refreshAll();
   }
 }
@@ -2084,7 +2102,7 @@ async function openFreeCase() {
     }
 
     if (!d.ok) {
-      notify(d.error || "Нет доступных бесплатных кейсов");
+      notify(d.error || "Бесплатный кейс доступен только за рефералку");
       refreshAll();
       return;
     }
@@ -2100,7 +2118,7 @@ async function openFreeCase() {
     }
 
     saveLocalBackup();
-    notify(`🎁 Выпало: ${d.reward_text || "Приз"}! Кейс исчез до нового промо или рефа.`);
+    notify(`🎁 Выпало: ${d.reward_text || "Приз"}!`);
     refreshAll();
   } catch (e) {
     notify("Ошибка при открытии кейса");
@@ -2123,7 +2141,7 @@ function updateDopBarUI() {
   if (infoEl) {
     infoEl.innerText = prog >= 100
       ? "Шкала заполнена! Забери бонус +10 ⭐️"
-      : "Растёт за промокоды, рефералов и пополнения";
+      : "Растёт за рефералов и пополнения";
   }
 }
 
@@ -2164,7 +2182,7 @@ function findGiftForPreset(invPrice, preset) {
 
   if (preset.type === "mult") {
     const desiredPrice = invPrice * preset.val;
-    const candidates = higher.filter(g => g.price >= desiredPrice * 0.7 && g.price <= desiredPrice * 1.6);
+    const candidates = higher.filter(g => g.price >= desiredPrice * 0.72 && g.price <= desiredPrice * 1.45);
     if (!candidates.length) return null;
     candidates.sort((a, b) => Math.abs(a.price - desiredPrice) - Math.abs(b.price - desiredPrice));
     return candidates[0];
@@ -2172,7 +2190,7 @@ function findGiftForPreset(invPrice, preset) {
 
   if (preset.type === "chance") {
     const desiredChance = preset.val;
-    const candidates = higher.filter(g => Math.abs(calcChanceForPair(invPrice, g.price) - desiredChance) <= 14);
+    const candidates = higher.filter(g => Math.abs(calcChanceForPair(invPrice, g.price) - desiredChance) <= 12);
     if (!candidates.length) return null;
     candidates.sort((a, b) => Math.abs(calcChanceForPair(invPrice, a.price) - desiredChance) - Math.abs(calcChanceForPair(invPrice, b.price) - desiredChance));
     return candidates[0];
@@ -2182,48 +2200,43 @@ function findGiftForPreset(invPrice, preset) {
 }
 
 function applyActivePresetToTarget() {
-  state.presetImpossible = false;
   const hintEl = document.getElementById("presetHint");
   const invItem = getSelectedInvItem();
 
   PRESET_DEFS.forEach(p => {
     const btn = document.getElementById(`preset-${p.key}`);
     if (!btn) return;
-    btn.classList.toggle("active", state.activePresetKey === p.key);
-    btn.disabled = !invItem || !findGiftForPreset(invItem.price, p);
+    const available = !!(invItem && findGiftForPreset(invItem.price, p));
+    btn.disabled = !available;
+    if (!available && state.activePresetKey === p.key) {
+      state.activePresetKey = null;
+    }
+    btn.classList.toggle("active", available && state.activePresetKey === p.key);
   });
 
   if (!state.activePresetKey) {
     if (hintEl) {
-      hintEl.className = "preset-hint";
-      hintEl.innerText = "Нажми x2–x8 или % — цель подберётся сама";
+      hintEl.innerText = invItem
+        ? "Нажми x2–x8 или % — доступные режимы подберут цель"
+        : "Выбери подарок в инвентаре";
     }
     return;
   }
 
   const preset = PRESET_DEFS.find(p => p.key === state.activePresetKey);
   if (!invItem || !preset) {
-    state.presetImpossible = true;
-    if (hintEl) {
-      hintEl.className = "preset-hint warn";
-      hintEl.innerText = "В таком режиме поставить нельзя";
-    }
+    state.activePresetKey = null;
     return;
   }
 
   const matchedGift = findGiftForPreset(invItem.price, preset);
   if (!matchedGift) {
-    state.presetImpossible = true;
-    if (hintEl) {
-      hintEl.className = "preset-hint warn";
-      hintEl.innerText = `Для ${invItem.name} (${invItem.price} ⭐️) нет подарка в режиме ${preset.key.toUpperCase()} — поставить нельзя`;
-    }
+    state.activePresetKey = null;
     return;
   }
 
   state.selectedTargetId = matchedGift.id;
   if (hintEl) {
-    hintEl.className = "preset-hint";
     hintEl.innerText = `Выбрано в ${preset.key.toUpperCase()}: ${matchedGift.name} (${matchedGift.price} ⭐️)`;
   }
 }
@@ -2232,34 +2245,20 @@ function selectPreset(type, val) {
   if (state.spinning || state.upgradingLock) return;
   const key = type === "mult" ? `x${val}` : `${val}`;
   const invItem = getSelectedInvItem();
+  if (!invItem) return;
+
+  const preset = PRESET_DEFS.find(p => p.key === key);
+  const matched = findGiftForPreset(invItem.price, preset);
+  if (!matched) return;
 
   if (state.activePresetKey === key) {
     state.activePresetKey = null;
-    state.presetImpossible = false;
     refreshAll();
     return;
   }
 
   state.activePresetKey = key;
-
-  if (!invItem) {
-    state.presetImpossible = true;
-    refreshAll();
-    notify("Сначала выбери подарок в инвентаре");
-    return;
-  }
-
-  const preset = PRESET_DEFS.find(p => p.key === key);
-  const matched = findGiftForPreset(invItem.price, preset);
-  if (!matched) {
-    state.presetImpossible = true;
-    refreshAll();
-    notify(`В режиме ${key.toUpperCase()} для этого подарка поставить нельзя`);
-    return;
-  }
-
   state.selectedTargetId = matched.id;
-  state.presetImpossible = false;
   refreshAll();
 }
 
@@ -2267,10 +2266,7 @@ function autoFixTargetIfNeeded() {
   const invItem = getSelectedInvItem();
   if (!invItem) return;
 
-  if (state.activePresetKey) {
-    applyActivePresetToTarget();
-    return;
-  }
+  applyActivePresetToTarget();
 
   const targetItem = getSelectedTargetItem();
   if (!targetItem || targetItem.price <= invItem.price) {
@@ -2336,7 +2332,7 @@ async function activatePromo() {
       input.value = "";
       saveLocalBackup();
       refreshAll();
-      notify(`🎉 Промокод активирован! +${d.reward} ⭐️ и +1 бесплатный кейс!`);
+      notify(`🎉 Промокод активирован! +${d.reward} ⭐️`);
     } else {
       notify(d.error || "Ошибка промокода");
     }
@@ -2369,7 +2365,7 @@ function getSelectedInvItem() {
 }
 
 function getSelectedTargetItem() {
-  return ALL_GIFTS.find(g => g.id === state.selectedTargetId) || STANDARD_GIFTS[4];
+  return ALL_GIFTS.find(g => g.id === state.selectedTargetId) || NFT_GIFTS[0];
 }
 
 function updateWithdrawBanner() {
@@ -2381,13 +2377,13 @@ function updateWithdrawBanner() {
     banner.innerHTML = `✅ <b>Условия вывода выполнены:</b> приглашено друзей: <b>${state.referrals}</b>, пополнено <b>${state.depositedStars}/25 ⭐️</b>. Бот выдаст обычный подарок сам.`;
   } else {
     const parts = [];
-    if (needRefs > 0) parts.push(`пригласить ещё <b>${needRefs}</b> друг(а/ей) после фри-спина`);
+    if (needRefs > 0) parts.push(`пригласить ещё <b>${needRefs}</b> уникальных друг(а/ей)`);
     if (needDep > 0) parts.push(`пополнить баланс ещё на <b>${needDep} ⭐️</b>`);
     banner.innerHTML = `🔒 <b>Для вывода осталось:</b> ${parts.join(" и ")}.`;
   }
 }
 
-function renderBottomArc(chancePct) {
+function renderTopArc(chancePct) {
   const ring = document.getElementById("wheelRing");
   if (!ring || chancePct <= 0) {
     if (ring) ring.style.background = "#1c2029";
@@ -2446,38 +2442,25 @@ function updateSlotsAndWheel() {
   }
 
   const rightEl = document.getElementById("rightSlot");
-  if (state.presetImpossible && invItem) {
-    rightEl.innerHTML = `<div style="font-size:11px;color:#f87171;font-weight:800;">Нет в таком<br>режиме</div>`;
-  } else {
-    rightEl.innerHTML = `
-      ${renderMedia(targetItem, true)}
-      <div class="s-title">${targetItem.name}</div>
-      <div class="s-price">${targetItem.price} ⭐️</div>
-    `;
-  }
+  rightEl.innerHTML = `
+    ${renderMedia(targetItem, true)}
+    <div class="s-title">${targetItem.name}</div>
+    <div class="s-price">${targetItem.price} ⭐️</div>
+  `;
 
   if (!invItem) {
     document.getElementById("chanceText").innerText = "0.00%";
     document.getElementById("multText").innerText = "НЕТ ПОДАРКА";
-    renderBottomArc(0);
+    renderTopArc(0);
     upgBtn.disabled = true;
     upgBtn.innerText = "⚡ КУПИ ПОДАРОК В МАГАЗИНЕ";
-    return 0;
-  }
-
-  if (state.presetImpossible) {
-    document.getElementById("chanceText").innerText = "0.00%";
-    document.getElementById("multText").innerText = "НЕДОСТУПНО";
-    renderBottomArc(0);
-    upgBtn.disabled = true;
-    upgBtn.innerText = "🚫 В ТАКОМ РЕЖИМЕ НЕЛЬЗЯ ПОСТАВИТЬ";
     return 0;
   }
 
   if (targetItem.price <= invItem.price) {
     document.getElementById("chanceText").innerText = "0.00%";
     document.getElementById("multText").innerText = "НУЖНА ЦЕЛЬ ДОРОЖЕ";
-    renderBottomArc(0);
+    renderTopArc(0);
     upgBtn.disabled = true;
     upgBtn.innerText = "🚫 ВЫБЕРИ ЦЕЛЬ ДОРОЖЕ";
     return 0;
@@ -2488,7 +2471,7 @@ function updateSlotsAndWheel() {
   document.getElementById("chanceText").innerText = displayChance.toFixed(2) + "%";
   document.getElementById("multText").innerText = displayChance >= 45 ? `средний шанс · x${mult}` : `шанс · x${mult}`;
 
-  renderBottomArc(displayChance);
+  renderTopArc(displayChance);
 
   upgBtn.disabled = false;
   upgBtn.innerText = "⚡ УЛУЧШИТЬ ПОДАРОК";
@@ -2531,7 +2514,7 @@ function renderGrid() {
     grid.innerHTML = list.map(g => {
       const tooCheap = invItem && g.price <= invItem.price;
       return `
-        <div class="gift-card ${g.isNft ? 'nft-border' : ''} ${g.id === state.selectedTargetId && !state.presetImpossible ? 'selected-target' : ''} ${tooCheap ? 'invalid-target' : ''}" onclick="selectTarget('${g.id}')">
+        <div class="gift-card ${g.isNft ? 'nft-border' : ''} ${g.id === state.selectedTargetId ? 'selected-target' : ''} ${tooCheap ? 'invalid-target' : ''}" onclick="selectTarget('${g.id}')">
           ${g.isNft ? '<div class="nft-tag">NFT</div>' : ''}
           ${renderMedia(g)}
           <div class="g-name">${g.name}</div>
@@ -2595,7 +2578,7 @@ async function withdrawGift(idx) {
   const needDep = Math.max(0, 25 - state.depositedStars);
   if (needRefs > 0 || needDep > 0) {
     const msgs = [];
-    if (needRefs > 0) msgs.push(`пригласи ещё ${needRefs} друг(а/ей) после фри-спина`);
+    if (needRefs > 0) msgs.push(`пригласи ещё ${needRefs} уникальных друг(а/ей)`);
     if (needDep > 0) msgs.push(`пополни баланс ещё на ${needDep} ⭐️`);
     notify(`🔒 Для вывода нужно: ${msgs.join(" и ")}`);
     return;
@@ -2656,7 +2639,6 @@ function selectTarget(id) {
   }
 
   state.activePresetKey = null;
-  state.presetImpossible = false;
   state.selectedTargetId = id;
   refreshAll();
 }
@@ -2692,7 +2674,7 @@ function sellGift(idx) {
 }
 
 async function runUpgrade() {
-  if (state.spinning || state.upgradingLock || state.presetImpossible) return;
+  if (state.spinning || state.upgradingLock) return;
   const invItem = getSelectedInvItem();
   const targetItem = getSelectedTargetItem();
 
@@ -2742,6 +2724,7 @@ async function runUpgrade() {
     isWin = false;
   }
 
+  // Зелёный сектор центрирован вокруг 0° (верх). Стрелка останавливается строго в зелёной зоне при выигрыше и вне её при проигрыше.
   const winHalfDeg = Math.min(175, Math.max(6, ((displayChance / 100) * 360) / 2));
   const stopAngle = isWin
     ? ((360 - winHalfDeg * 0.75 + Math.random() * (winHalfDeg * 1.5)) % 360)
@@ -2948,10 +2931,8 @@ async def api_set_state(request):
                 await db.execute(
                     """
                     UPDATE users
-                    SET referrals_count = referrals_count + 1,
-                        stars = ROUND(stars + ?, 2),
-                        free_case_credits = free_case_credits + 1,
-                        dop_progress = MIN(100, dop_progress + 25)
+                    SET stars = ROUND(stars + ?, 2),
+                        dop_progress = MIN(100, dop_progress + 10)
                     WHERE user_id = ?
                     """,
                     (REF_SPIN_BONUS_STARS, ref_uid),
@@ -2981,7 +2962,7 @@ async def api_free_case(request):
     if credits <= 0:
         return web.json_response({
             "ok": False,
-            "error": "Бесплатный кейс недоступен. Активируй промокод или пригласи друга по реф. ссылке!",
+            "error": "Бесплатный кейс доступен только за приглашение друзей по реферальной ссылке!",
             "free_case_credits": 0,
         })
 
@@ -3138,7 +3119,6 @@ async def api_promo(request):
             """
             UPDATE users
             SET stars = ROUND(stars + ?, 2),
-                free_case_credits = free_case_credits + 1,
                 dop_progress = MIN(100, dop_progress + 20)
             WHERE user_id = ?
             """,
@@ -3174,7 +3154,7 @@ async def api_withdraw(request):
     if need_refs > 0 or need_dep > 0:
         parts = []
         if need_refs > 0:
-            parts.append(f"пригласить ещё {need_refs} друг(а/ей) после фри-спина")
+            parts.append(f"пригласить ещё {need_refs} уникальных друг(а/ей)")
         if need_dep > 0:
             dep_str = int(need_dep) if need_dep.is_integer() else need_dep
             parts.append(f"пополнить баланс ещё на {dep_str} ⭐️")
