@@ -3,7 +3,7 @@ import json
 import logging
 import os
 import time
-import aiosqlite
+import storage
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, CommandObject, Command
@@ -33,7 +33,7 @@ if not BOT_TOKEN:
 BOT_USERNAME = os.getenv("BOT_USERNAME", "UpgraderGiftGame_bot").strip()
 WEBAPP_URL = os.getenv("WEBAPP_URL", "https://upgrader-gift-game.onrender.com").strip()
 ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "admin").strip()
-DB_PATH = os.getenv("DB_PATH", "upgrader.db").strip()
+DATABASE = storage.backend(os.environ)
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
 ADMIN_CHAT_ID = int(os.getenv("ADMIN_ID", "0"))
@@ -46,7 +46,7 @@ regular, stock = {}, {}
 
 
 async def tx(action, *args):
-    return await asyncio.to_thread(game.transaction, DB_PATH, action, *args)
+    return await asyncio.to_thread(storage.transaction, DATABASE, action, *args)
 
 
 def is_admin_check(user_id, username=""):
@@ -97,6 +97,27 @@ async def cmd_start(message: Message, command: CommandObject):
         parse_mode="HTML",
         reply_markup=kb.as_markup(),
     )
+
+
+@dp.message(Command("dbstatus"))
+async def dbstatus(message: Message, command: CommandObject):
+    if not is_admin_check(message.from_user.id) or message.chat.type != "private":
+        return
+    raw = (command.args or str(message.from_user.id)).strip()
+    if not raw.isdecimal() or not 0 < int(raw) < 2**63:
+        await message.answer("/dbstatus ID")
+        return
+    info = await tx(storage.stats)
+    row = await tx(storage.check_account,int(raw))
+    backend = "PostgreSQL / upgrader" if storage.is_pg(DATABASE) else "SQLite / локально"
+    text = (f"{backend} · пользователей {info['users']} · платежей {info['payments']}\n"
+            f"ID {raw} · ")
+    if row:
+        text += (f"баланс {row['stars']} ⭐ · пополнено {row['deposited_stars']} ⭐\n"
+                 f"Записано платежей {row['charges']}, операций {row['actions']}")
+    else:
+        text += "нет записи"
+    await message.answer(text)
 
 
 @dp.message(Command("admin"))
@@ -163,13 +184,7 @@ async def step_bal_username(message: Message, state: FSMContext):
         await message.answer("Напиши @username или ID игрока:")
         return
 
-    async with aiosqlite.connect(DB_PATH) as db:
-        if raw.isdigit():
-            cur = await db.execute("SELECT user_id, username, stars FROM users WHERE user_id = ?", (int(raw),))
-        else:
-            cur = await db.execute("SELECT user_id, username, stars FROM users WHERE LOWER(username) = ?", (raw.lower(),))
-        row = await cur.fetchone()
-
+    row = await tx(storage.find_user, raw)
     if not row:
         await message.answer(
             f"❌ Игрок <code>@{raw}</code> не найден в базе бота.\n"
@@ -193,21 +208,7 @@ async def step_bal_username(message: Message, state: FSMContext):
 async def apply_balance_delta(target_uid: int, op: str, amount: float) -> tuple[bool, str, float]:
     if not 0 < amount <= 10**10:
         return False, "Сумма должна быть больше нуля", 0.0
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("BEGIN IMMEDIATE")
-        cur = await db.execute("SELECT stars, username FROM users WHERE user_id = ?", (target_uid,))
-        row = await cur.fetchone()
-        if not row:
-            return False, "Игрок не найден", 0.0
-        old_stars = float(row[0] or 0)
-        uname = row[1] or str(target_uid)
-        if op == "add":
-            new_stars = round(old_stars + amount, 2)
-        else:
-            new_stars = round(max(0.0, old_stars - amount), 2)
-        await db.execute("UPDATE users SET stars = ? WHERE user_id = ?", (new_stars, target_uid))
-        await db.commit()
-    return True, uname, new_stars
+    return await tx(storage.change_balance, target_uid, op, amount)
 
 
 @dp.callback_query(F.data.startswith("adm:balop:"))
@@ -386,12 +387,7 @@ async def msg_promo_reward(message: Message, state: FSMContext):
 
 
 async def save_new_promo(code: str, reward: float, max_uses: int):
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "INSERT OR REPLACE INTO promocodes (code, reward, max_uses, used_count) VALUES (?, ?, ?, 0)",
-            (code, reward, max_uses),
-        )
-        await db.commit()
+    await tx(storage.save_promo, code, reward, max_uses)
 
 
 @dp.callback_query(AdminStates.waiting_promo_uses, F.data.startswith("adm:puses:"))
@@ -449,10 +445,7 @@ async def msg_promo_uses(message: Message, state: FSMContext):
 async def cb_list_promos(call: CallbackQuery):
     if not is_admin_check(call.from_user.id, call.from_user.username or ""):
         return
-    async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute("SELECT code, reward, max_uses, used_count FROM promocodes ORDER BY rowid DESC LIMIT 25")
-        rows = await cur.fetchall()
-
+    rows = await tx(storage.list_promos)
     lines = ["📋 <b>Последние промокоды:</b>\n"]
     for code, reward, max_uses, used in rows:
         lim = "♾" if max_uses == -1 else str(max_uses)
@@ -492,7 +485,14 @@ async def resolve(message: Message, command: CommandObject):
 
 @dp.pre_checkout_query()
 async def pre_checkout(query: PreCheckoutQuery):
-    ok = game.valid_invoice(query.from_user.id, query.invoice_payload, query.currency, query.total_amount)
+    ok = os.getenv("PAYMENTS_ENABLED") == "1" and game.valid_invoice(
+        query.from_user.id, query.invoice_payload, query.currency, query.total_amount)
+    if ok:
+        try:
+            await asyncio.wait_for(tx(storage.check_account, query.from_user.id), timeout=4)
+        except Exception:
+            logging.error("Checkout blocked: database unavailable")
+            ok = False
     await query.answer(ok=ok,error_message=None if ok else "Создайте новый счёт")
 
 
@@ -624,6 +624,8 @@ async def api_handler(request):
         elif kind == "history":
             result = await tx(history,uid)
         elif kind == "invoice":
+            if os.getenv("PAYMENTS_ENABLED") != "1":
+                raise game.Reject("Пополнения временно отключены на время сверки платежей")
             raw = request.query.get("amount","")
             if not re.fullmatch("[0-9]{1,6}",raw) or not 1 <= int(raw) <= 100000:
                 raise game.Reject("Сумма должна быть от 1 до 100000 ⭐")
@@ -677,14 +679,14 @@ def application():
 async def maintenance():
     last_backup = 0
     while True:
-        if time.time()-last_backup >= 3600:
+        if not storage.is_pg(DATABASE) and time.time()-last_backup >= 3600:
             try:
-                folder = Path(os.getenv("BACKUP_DIR",str(Path(DB_PATH).parent/"backups")))
+                folder = Path(os.getenv("BACKUP_DIR",str(Path(DATABASE).parent/"backups")))
                 folder.mkdir(parents=True,exist_ok=True)
                 slot = int(time.time()//3600)%24
-                dest = folder / f"{Path(DB_PATH).name}.{slot}.bak"
+                dest = folder / f"{Path(DATABASE).name}.{slot}.bak"
                 temp = str(dest)+".tmp"
-                await asyncio.to_thread(game.backup,DB_PATH,temp)
+                await asyncio.to_thread(game.backup,DATABASE,temp)
                 os.replace(temp,dest)
                 last_backup = time.time()
             except Exception:
@@ -694,9 +696,10 @@ async def maintenance():
 
 
 async def main():
-    if (not Path(DB_PATH).is_file() or not Path(DB_PATH).stat().st_size) and (os.getenv("GITHUB_REPO") or os.getenv("REQUIRE_EXISTING_DB") == "1"):
-        raise RuntimeError("Не найдена прежняя база. Восстановите проверенную копию в DB_PATH.")
-    await asyncio.to_thread(game.initialize,DB_PATH)
+    info = await asyncio.to_thread(storage.initialize,DATABASE)
+    logging.info("Database ready: %s users=%s payments=%s pending=%s",
+                 "PostgreSQL (upgrader)" if storage.is_pg(DATABASE) else "local SQLite",
+                 info["users"],info["payments"],info["pending"])
     await refresh_gifts()
     runner = web.AppRunner(application())
     await runner.setup()

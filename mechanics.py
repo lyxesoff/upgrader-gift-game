@@ -133,6 +133,7 @@ def chance_bp(price, target):
 def transaction(path, action, *args):
     with closing(sqlite3.connect(path, timeout=10)) as db, db:
         db.row_factory = sqlite3.Row
+        db.create_function("least", 2, min)
         db.execute("BEGIN IMMEDIATE")
         return action(db, *args)
 
@@ -241,10 +242,10 @@ def account(db, uid, username="", ref=None):
     row = db.execute("SELECT * FROM users WHERE user_id=?", (uid,)).fetchone()
     if not row:
         if ref and ref != uid and db.execute("SELECT 1 FROM users WHERE user_id=?", (ref,)).fetchone():
-            if db.execute("INSERT OR IGNORE INTO referral_links_used VALUES(?,?,?)",
+            if db.execute("INSERT INTO referral_links_used VALUES(?,?,?) ON CONFLICT DO NOTHING",
                           (uid, ref, int(time.time()))).rowcount:
                 db.execute("""UPDATE users SET referrals_count=referrals_count+1,
-                    stars=round(stars+?,2),dop_progress=min(100,dop_progress+25) WHERE user_id=?""",
+                    stars=round(stars+?,2),dop_progress=least(100,dop_progress+25) WHERE user_id=?""",
                            (REF_JOIN_BONUS_STARS, ref))
             else:
                 ref = None
@@ -275,8 +276,8 @@ def account(db, uid, username="", ref=None):
 def adjust(db, uid, amount, progress=0):
     if not -10**10 <= amount <= 10**10:
         raise Reject("Некорректная сумма")
-    if not db.execute("""UPDATE users SET stars=round((round(stars*100)+round(?*100))/100.0,2),
-        dop_progress=min(100,dop_progress+?) WHERE user_id=? AND round(stars*100)+round(?*100)>=0""",
+    if not db.execute("""UPDATE users SET stars=round((round(stars*100)+round(CAST(? AS NUMERIC)*100))/100.0,2),
+        dop_progress=least(100,dop_progress+?) WHERE user_id=? AND round(stars*100)+round(CAST(? AS NUMERIC)*100)>=0""",
                       (amount, progress, uid, amount)).rowcount:
         raise Reject("Недостаточно ⭐️")
 
@@ -291,10 +292,10 @@ def credit(db, uid, charge, payload, currency, amount):
     if not charge or not (valid_invoice(uid, payload, currency, amount) or
                           (payload == f"upg_topup_{amount}" and currency == "XTR" and 0 < amount <= 10**10)):
         raise Reject("Проверьте платёж")
-    if not db.execute("INSERT OR IGNORE INTO payments VALUES(?,?,?,?,?)",
+    if not db.execute("INSERT INTO payments VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING",
                       (charge, uid, amount, payload, int(time.time()))).rowcount:
         return False
-    db.execute("INSERT OR IGNORE INTO users(user_id) VALUES(?)", (uid,))
+    db.execute("INSERT INTO users(user_id) VALUES(?) ON CONFLICT DO NOTHING", (uid,))
     adjust(db, uid, amount, 25)
     db.execute("UPDATE users SET deposited_stars=deposited_stars+? WHERE user_id=?", (amount,uid))
     return True
@@ -327,7 +328,7 @@ def promo(db, uid, code):
     row = db.execute("SELECT * FROM promocodes WHERE code=?", (code,)).fetchone()
     if not row or (row["max_uses"] != -1 and row["used_count"] >= row["max_uses"]):
         raise Reject("Промокод недоступен")
-    if not db.execute("INSERT OR IGNORE INTO promo_activations VALUES(?,?)", (uid,code)).rowcount:
+    if not db.execute("INSERT INTO promo_activations VALUES(?,?) ON CONFLICT DO NOTHING", (uid,code)).rowcount:
         raise Reject("Ты уже активировал этот код")
     db.execute("UPDATE promocodes SET used_count=used_count+1 WHERE code=?", (code,))
     adjust(db, uid, row["reward"], 20)
@@ -345,7 +346,8 @@ def available(db, gift, stock, instance=None):
 
 
 def reserve(db, serial, item):
-    db.execute("INSERT OR REPLACE INTO stock(serial,instance) VALUES(?,?)",
+    db.execute("INSERT INTO stock(serial,instance) VALUES(?,?) "
+               "ON CONFLICT(serial) DO UPDATE SET instance=excluded.instance",
                (serial,item["instance_id"]))
 
 
@@ -426,7 +428,7 @@ def operate(db, uid, kind, body, key, stock, regular):
             dest = regular.get(item["id"])
             if not dest:
                 raise Reject("Точного подарка сейчас нет. Предмет сохранён")
-        db.execute("INSERT INTO withdrawals VALUES(?,?,?,?,?,?)",
+        db.execute("INSERT INTO withdrawals(uid,key,item,destination,status,created) VALUES(?,?,?,?,?,?)",
                    (uid,key,json.dumps(item),json.dumps(dest),"pending",int(time.time())))
         result.update(ok=False,pending=True,withdrawal_id=key,error="Вывод на проверке")
     else:
@@ -435,7 +437,7 @@ def operate(db, uid, kind, body, key, stock, regular):
         db.execute("DELETE FROM stock WHERE instance=? AND sent=0", (item["instance_id"],))
     if kind in ("sell","upgrade-prepare","buy","withdraw"):
         save_inv(db,uid,inv)
-    db.execute("INSERT INTO operations VALUES(?,?,?,?,?,?)",
+    db.execute("INSERT INTO operations(uid,key,kind,params,result,created) VALUES(?,?,?,?,?,?)",
                (uid,key,kind,params,json.dumps(result),int(time.time())))
     response = dict(account(db,uid), **result)
     if kind == "withdraw":

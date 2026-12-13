@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import mechanics as game
+import storage
 from test_mechanics import signed
 
 
@@ -49,7 +50,7 @@ class API(unittest.TestCase):
         import re
         import time
         self.env = dict(UI_DIR=Path(__file__).resolve().parent,json=json, asyncio=SimpleNamespace(to_thread=inline), game=game, logging=logging, re=re, time=time,
-                        bot=self.bot, DB_PATH=self.db, BOT_TOKEN="test", ADMIN_CHAT_ID=0,
+                        bot=self.bot, DATABASE=self.db, storage=storage, os=SimpleNamespace(getenv=lambda name:"1"), BOT_TOKEN="test", ADMIN_CHAT_ID=0,
                         BUSINESS_ID="test", MAX_FEE=5, ALLOWED_NFT={"PlushPepe-1"},
                         BOT_USERNAME="test", GIFT_IDS={}, stock={},regular={"heart_15":"heart"},
                         TelegramBadRequest=Rejected, TelegramForbiddenError=Rejected,
