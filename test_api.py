@@ -179,6 +179,25 @@ class API(unittest.TestCase):
         self.assertEqual(result["inventory"],[item])
 
     @offline
+    async def test_reserved_seventy_and_paid_balance(self):
+        self.env.update(MODE="live", OPENING=70*bank.UNIT)
+        funds = self.bot.get_my_star_balance.return_value
+        funds.amount = 570  # 500 purchased, 70 held
+        before = (await self.call("state"))[1]
+        with patch.object(game.secrets, "randbelow", return_value=0) as draw:
+            denied = (await self.call("daily-spin"))[1]
+            self.assertFalse(denied["ok"])
+            draw.assert_not_called()
+            self.assertEqual(before, (await self.call("state"))[1])
+            funds.amount += 25
+            first = (await self.call("daily-spin"))[1]
+            self.assertTrue(first["ok"])
+            self.assertEqual(first["stars"], 500)
+            self.assertEqual(first, (await self.call("daily-spin"))[1])
+            draw.assert_called_once()
+            self.assertFalse((await self.call("daily-spin","daily-second"))[1]["ok"])
+
+    @offline
     async def test_bank(self):
         item = (await self.call("buy",gift_id="heart_15"))[1]["inventory"][0]
         args = dict(instance_id=item["instance_id"],target_id="cake_50")
@@ -269,16 +288,22 @@ const window = {scrollTo(){},addEventListener(){},Telegram:{WebApp:{ready(){},ex
 const setInterval = ()=>{};
 const setTimeout = (f,ms)=>{if (ms===5300) queueMicrotask(f)};
 const localStorage = {getItem(){},setItem(){},removeItem(){}};
-let inv = [], roundId, requests = [];
+let inv = [], roundId, requests = [], closed = false, fullReply = false;
 async function fetch(url,opts){
   requests.push(url);
+  if (closed) return {ok:false,status:403};
   assert.equal(opts.headers["X-Telegram-Init-Data"],"signed");
   let response = {ok:true,inventory:inv,stars:100};
+  if(url==="/api/buy" || url==="/api/sell"){
+    inv = url.endsWith("buy") ? [{...STANDARD_GIFTS[0],instance_id:"a"}] : [];
+    response = {ok:true,stars:inv.length?85:100,inventory:inv,dop_progress:40,sold_price:15};
+  }
   if(url==="/api/upgrade-prepare"){
     roundId = opts.headers["Idempotency-Key"];
     assert.equal(JSON.parse(opts.body).instance_id,"a");
     inv = [{...STANDARD_GIFTS[4],instance_id:"b"}];
     response = {ok:true,win:true,chance:25.5};
+    if(fullReply) Object.assign(response,{inventory:inv,stars:85,won_gift:inv[0]});
   }
   if(url==="/api/upgrade-finalize"){
     assert.equal(JSON.parse(opts.body).round_id,roundId);
@@ -290,6 +315,21 @@ async function fetch(url,opts){
         check = """
 setImmediate(async()=>{
   for(const [a,b,bp] of pairs) assert.equal(Math.round(calcChanceForPair(a,b)*100),bp);
+  closed = true;
+  const start = requests.length;
+  await loadState();
+  assert.equal(requests.length,start+1);
+  assert.match(nodes.connectionNote.textContent,/Закрытая проверка/);
+  assert.equal(nodes.starsVal.innerText,"—");
+  assert.equal(nodes.dailySpinBtn.disabled,true);
+  await Promise.all([previewUpgrade(),previewUpgrade()]);
+  assert.equal(requests.length,start+1);
+  assert.equal(state.currentRotorDeg,137);
+  assert.equal(state.upgradingLock,false);
+  assert.equal(nodes.upgBtn.disabled,true);
+  closed = false;
+  await loadState();
+  assert.equal(nodes.connectionNote.hidden,true);
   assert.equal(ALL_GIFTS.length,53);
   assert.ok(Math.abs(getBottomGreenRange(1.2).arcDeg-4.32)<0.001);
   inv = [{...STANDARD_GIFTS[0],instance_id:"a"}];
@@ -315,6 +355,17 @@ setImmediate(async()=>{
   switchTab("inv");
   await runUpgrade();
   assert.ok(requests.includes("/api/upgrade-finalize"));
+  assert.equal(state.inventory[0].instance_id,"b");
+  requests = [];
+  await sellGift(0);
+  await buyGift(STANDARD_GIFTS[0].id);
+  assert.deepEqual(requests,["/api/sell","/api/buy"]);
+  assert.equal(state.stars,85);
+  assert.equal(state.dopProgress,40);
+  fullReply = true;
+  requests = [];
+  await runUpgrade();
+  assert.deepEqual(requests,["/api/upgrade-prepare","/api/state"]);
   assert.equal(state.inventory[0].instance_id,"b");
   assert.equal(state.upgradingLock,false);
 });
