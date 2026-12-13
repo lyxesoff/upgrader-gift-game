@@ -2,20 +2,88 @@ import asyncio
 import json
 import logging
 import os
+import random
+import time
 import aiosqlite
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import CommandStart
-from aiogram.types import Message, LabeledPrice, PreCheckoutQuery, WebAppInfo, MenuButtonWebApp
+from aiogram.filters import CommandStart, CommandObject, Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import (
+    Message,
+    CallbackQuery,
+    LabeledPrice,
+    PreCheckoutQuery,
+    WebAppInfo,
+    MenuButtonWebApp,
+)
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 BOT_TOKEN = "9046903041:AAEzqkR1iKykzHv0RP9YndcAiulX4sMzYC0"
+BOT_USERNAME = "UpgraderGiftGame_bot"
 WEBAPP_URL = "https://upgrader-gift-game.onrender.com"
+ADMIN_USERNAME = "huylop"
 DB_PATH = "upgrader.db"
 
 logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN)
-dp = Dispatcher()
+dp = Dispatcher(storage=MemoryStorage())
+ADMIN_CHAT_ID = int(os.getenv("ADMIN_ID", "0"))
+
+TELEGRAM_GIFT_IDS: dict[tuple[str, int], str] = {}
+
+INITIAL_PROMOS = [
+    ("SNOW15", 15, 50),
+    ("WINTER15", 15, 50),
+    ("GIFT15", 15, 50),
+    ("STAR15", 15, 50),
+    ("XMAS15", 15, 50),
+    ("SANTA15", 15, 50),
+    ("FROST15", 15, 50),
+    ("NY2027", 15, 50),
+    ("LUCK15", 15, 50),
+    ("BONUS15", 15, 50),
+    ("MAGIC25", 25, 30),
+    ("TREE25", 25, 30),
+    ("ELKA25", 25, 30),
+    ("VIP25", 25, 30),
+    ("TOP25", 25, 30),
+    ("MEGA50", 50, 15),
+    ("SUPER50", 50, 15),
+    ("GOLD50", 50, 15),
+    ("KING100", 100, 5),
+    ("LEGEND100", 100, 5),
+]
+
+
+class AdminStates(StatesGroup):
+    waiting_promo_code = State()
+    waiting_promo_reward = State()
+    waiting_promo_uses = State()
+    waiting_rig_username = State()
+
+
+def is_admin_check(user_id: int, username: str = "") -> bool:
+    if ADMIN_CHAT_ID and int(user_id) == ADMIN_CHAT_ID:
+        return True
+    if username and username.lstrip("@").lower() == ADMIN_USERNAME.lower():
+        return True
+    return False
+
+
+async def refresh_telegram_gifts():
+    try:
+        res = await bot.get_available_gifts()
+        TELEGRAM_GIFT_IDS.clear()
+        for g in res.gifts:
+            emoji = getattr(g.sticker, "emoji", "") or ""
+            stars = int(g.star_count)
+            if emoji:
+                TELEGRAM_GIFT_IDS[(emoji, stars)] = g.id
+    except Exception as e:
+        logging.error(f"Ошибка загрузки подарков Telegram API: {e}")
 
 
 async def init_db():
@@ -24,52 +92,447 @@ async def init_db():
             """
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
-                stars REAL NOT NULL DEFAULT 100,
-                inventory TEXT NOT NULL DEFAULT '[]'
+                username TEXT NOT NULL DEFAULT '',
+                stars REAL NOT NULL DEFAULT 50,
+                inventory TEXT NOT NULL DEFAULT '[]',
+                referrer_id INTEGER DEFAULT NULL,
+                referrals_count INTEGER NOT NULL DEFAULT 0,
+                last_daily_spin INTEGER NOT NULL DEFAULT 0,
+                rig_mode TEXT NOT NULL DEFAULT 'normal'
             )
             """
         )
-        # На случай если таблица осталась от старой версии без колонки inventory
-        try:
-            await db.execute("ALTER TABLE users ADD COLUMN inventory TEXT NOT NULL DEFAULT '[]'")
-        except Exception:
-            pass
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS promocodes (
+                code TEXT PRIMARY KEY,
+                reward REAL NOT NULL,
+                max_uses INTEGER NOT NULL,
+                used_count INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS promo_activations (
+                user_id INTEGER NOT NULL,
+                code TEXT NOT NULL,
+                PRIMARY KEY (user_id, code)
+            )
+            """
+        )
+        for col_sql in [
+            "ALTER TABLE users ADD COLUMN username TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE users ADD COLUMN inventory TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE users ADD COLUMN referrer_id INTEGER DEFAULT NULL",
+            "ALTER TABLE users ADD COLUMN referrals_count INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN last_daily_spin INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN rig_mode TEXT NOT NULL DEFAULT 'normal'",
+        ]:
+            try:
+                await db.execute(col_sql)
+            except Exception:
+                pass
+
+        for code, reward, max_uses in INITIAL_PROMOS:
+            await db.execute(
+                "INSERT OR IGNORE INTO promocodes (code, reward, max_uses, used_count) VALUES (?, ?, ?, 0)",
+                (code, reward, max_uses),
+            )
         await db.commit()
 
 
-async def get_user_data(user_id: int) -> dict:
+async def get_user_data(user_id: int, username: str = "", ref_id: int | None = None) -> dict:
+    clean_uname = username.lstrip("@").lower() if username else ""
     async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute("SELECT stars, inventory FROM users WHERE user_id = ?", (user_id,))
+        cur = await db.execute(
+            "SELECT stars, inventory, referrals_count, last_daily_spin, rig_mode, username FROM users WHERE user_id = ?",
+            (user_id,),
+        )
         row = await cur.fetchone()
         if not row:
             default_inv = json.dumps([
-                {"id": "homemadecake", "name": "HOMEMADE CAKE", "price": 25, "img": "https://nft.fragment.com/gift/homemadecake-1.medium.jpg"}
+                {
+                    "id": "heart_15",
+                    "name": "СЕРДЕЧКО",
+                    "price": 15,
+                    "isNft": False,
+                    "emoji": "❤️",
+                    "img": "",
+                }
             ])
+            valid_ref = ref_id if (ref_id and ref_id != user_id) else None
             await db.execute(
-                "INSERT INTO users (user_id, stars, inventory) VALUES (?, 100, ?)",
-                (user_id, default_inv),
+                """
+                INSERT INTO users (user_id, username, stars, inventory, referrer_id, referrals_count, last_daily_spin, rig_mode)
+                VALUES (?, ?, 50, ?, ?, 0, 0, 'normal')
+                """,
+                (user_id, clean_uname, default_inv, valid_ref),
             )
+            if valid_ref:
+                await db.execute(
+                    """
+                    UPDATE users
+                    SET referrals_count = referrals_count + 1,
+                        stars = ROUND(stars + 15, 2)
+                    WHERE user_id = ?
+                    """,
+                    (valid_ref,),
+                )
             await db.commit()
-            return {"stars": 100.0, "inventory": json.loads(default_inv)}
+            return {
+                "stars": 50.0,
+                "inventory": json.loads(default_inv),
+                "referrals": 0,
+                "daily_cd": 0,
+                "rig_mode": "normal",
+            }
+
+        if clean_uname and clean_uname != (row[5] or ""):
+            await db.execute("UPDATE users SET username = ? WHERE user_id = ?", (clean_uname, user_id))
+            await db.commit()
+
         try:
             inv = json.loads(row[1]) if row[1] else []
         except Exception:
             inv = []
-        return {"stars": round(float(row[0]), 2), "inventory": inv}
+        now = int(time.time())
+        daily_cd = max(0, 86400 - (now - int(row[3] or 0)))
+        return {
+            "stars": round(float(row[0]), 2),
+            "inventory": inv,
+            "referrals": int(row[2] or 0),
+            "daily_cd": daily_cd,
+            "rig_mode": row[4] or "normal",
+        }
+
+
+def admin_main_kb():
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🎟 Сделать промокод", callback_data="adm:new_promo")
+    kb.button(text="🎯 Сделать подкрут игроку", callback_data="adm:new_rig")
+    kb.button(text="📋 Список промокодов", callback_data="adm:list_promos")
+    kb.adjust(1)
+    return kb.as_markup()
 
 
 @dp.message(CommandStart())
-async def cmd_start(message: Message):
-    await get_user_data(message.from_user.id)
+async def cmd_start(message: Message, command: CommandObject):
+    global ADMIN_CHAT_ID
+    user = message.from_user
+    if user.username and user.username.lower() == ADMIN_USERNAME.lower():
+        ADMIN_CHAT_ID = user.id
+
+    ref_id = None
+    if command.args and command.args.startswith("ref_"):
+        try:
+            ref_id = int(command.args.split("_")[1])
+        except ValueError:
+            ref_id = None
+
+    await get_user_data(user.id, username=user.username or "", ref_id=ref_id)
+
     kb = InlineKeyboardBuilder()
     kb.button(text="🎄 Открыть UpgraderGift App", web_app=WebAppInfo(url=WEBAPP_URL))
     await message.answer(
         "🎄 <b>UpgraderGift — Новогодний Апгрейдер Подарков!</b>\n\n"
-        "Покупай классические подарки в магазине, выбирай их в инвентаре и улучшай до редких NFT!\n"
-        "Нажми кнопку ниже, чтобы запустить приложение:",
+        "• Покупай обычные подарки Telegram (от ❤️ за 15 ⭐️ до 💍 Кольца за 100 ⭐️) и улучшай их!\n"
+        "• Активируй промокоды в Профиле и забирай бонусные звёзды\n"
+        "• Выводи выигранные подарки прямо в Telegram!",
         parse_mode="HTML",
         reply_markup=kb.as_markup(),
     )
+
+
+# ================= АДМИН-ПАНЕЛЬ В БОТЕ (/admin) =================
+
+@dp.message(Command("admin"))
+async def cmd_admin(message: Message, state: FSMContext):
+    global ADMIN_CHAT_ID
+    user = message.from_user
+    if not is_admin_check(user.id, user.username or ""):
+        return
+    ADMIN_CHAT_ID = user.id
+    await state.clear()
+    await message.answer(
+        "👑 <b>Админ-панель UpgraderGift (@huylop)</b>\n\nВыбери действие:",
+        parse_mode="HTML",
+        reply_markup=admin_main_kb(),
+    )
+
+
+@dp.callback_query(F.data == "adm:menu")
+async def cb_admin_menu(call: CallbackQuery, state: FSMContext):
+    if not is_admin_check(call.from_user.id, call.from_user.username or ""):
+        return
+    await state.clear()
+    await call.message.edit_text(
+        "👑 <b>Админ-панель UpgraderGift (@huylop)</b>\n\nВыбери действие:",
+        parse_mode="HTML",
+        reply_markup=admin_main_kb(),
+    )
+    await call.answer()
+
+
+# --- СОЗДАНИЕ ПРОМОКОДА ---
+
+@dp.callback_query(F.data == "adm:new_promo")
+async def cb_new_promo(call: CallbackQuery, state: FSMContext):
+    if not is_admin_check(call.from_user.id, call.from_user.username or ""):
+        return
+    await state.set_state(AdminStates.waiting_promo_code)
+    kb = InlineKeyboardBuilder()
+    kb.button(text="❌ Отмена", callback_data="adm:menu")
+    await call.message.edit_text(
+        "🎟 <b>Создание промокода (Шаг 1/3)</b>\n\nНапиши название промокода (например: <code>WOLF100</code>):",
+        parse_mode="HTML",
+        reply_markup=kb.as_markup(),
+    )
+    await call.answer()
+
+
+@dp.message(AdminStates.waiting_promo_code)
+async def step_promo_code(message: Message, state: FSMContext):
+    if not is_admin_check(message.from_user.id, message.from_user.username or ""):
+        return
+    code = (message.text or "").strip().upper().replace(" ", "")
+    if not code:
+        await message.answer("Напиши нормальное слово для промокода:")
+        return
+    await state.update_data(code=code)
+    await state.set_state(AdminStates.waiting_promo_reward)
+
+    kb = InlineKeyboardBuilder()
+    for s in [15, 25, 50, 100, 250, 500]:
+        kb.button(text=f"{s} ⭐️", callback_data=f"adm:preward:{s}")
+    kb.button(text="❌ Отмена", callback_data="adm:menu")
+    kb.adjust(3, 3, 1)
+
+    await message.answer(
+        f"🎟 Промокод: <code>{code}</code>\n\n<b>Шаг 2/3:</b> Выбери сколько звёзд он даёт (или напиши своё число в чат):",
+        parse_mode="HTML",
+        reply_markup=kb.as_markup(),
+    )
+
+
+def promo_uses_kb():
+    kb = InlineKeyboardBuilder()
+    kb.button(text="1 (кто 1 успеет)", callback_data="adm:puses:1")
+    kb.button(text="3 чел.", callback_data="adm:puses:3")
+    kb.button(text="5 чел.", callback_data="adm:puses:5")
+    kb.button(text="6 чел.", callback_data="adm:puses:6")
+    kb.button(text="8 чел.", callback_data="adm:puses:8")
+    kb.button(text="15 чел.", callback_data="adm:puses:15")
+    kb.button(text="50 чел.", callback_data="adm:puses:50")
+    kb.button(text="♾ Неограниченно", callback_data="adm:puses:-1")
+    kb.button(text="❌ Отмена", callback_data="adm:menu")
+    kb.adjust(2, 3, 2, 1, 1)
+    return kb.as_markup()
+
+
+@dp.callback_query(AdminStates.waiting_promo_reward, F.data.startswith("adm:preward:"))
+async def cb_promo_reward(call: CallbackQuery, state: FSMContext):
+    reward = float(call.data.split(":")[-1])
+    data = await state.get_data()
+    await state.update_data(reward=reward)
+    await state.set_state(AdminStates.waiting_promo_uses)
+    await call.message.edit_text(
+        f"🎟 Промокод: <code>{data['code']}</code> на <b>{int(reward)} ⭐️</b>\n\n"
+        "<b>Шаг 3/3:</b> Сколько человек сможет использовать промокод? (Выбери кнопкой или напиши своё число):",
+        parse_mode="HTML",
+        reply_markup=promo_uses_kb(),
+    )
+    await call.answer()
+
+
+@dp.message(AdminStates.waiting_promo_reward)
+async def msg_promo_reward(message: Message, state: FSMContext):
+    try:
+        reward = float((message.text or "").replace(",", ".").strip())
+        if reward <= 0:
+            raise ValueError
+    except ValueError:
+        await message.answer("Введи число больше нуля (например: 30):")
+        return
+    data = await state.get_data()
+    await state.update_data(reward=reward)
+    await state.set_state(AdminStates.waiting_promo_uses)
+    await message.answer(
+        f"🎟 Промокод: <code>{data['code']}</code> на <b>{reward} ⭐️</b>\n\n"
+        "<b>Шаг 3/3:</b> Сколько человек сможет использовать промокод? (Выбери кнопкой или напиши своё число):",
+        parse_mode="HTML",
+        reply_markup=promo_uses_kb(),
+    )
+
+
+async def save_new_promo(code: str, reward: float, max_uses: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT OR REPLACE INTO promocodes (code, reward, max_uses, used_count) VALUES (?, ?, ?, 0)",
+            (code, reward, max_uses),
+        )
+        await db.commit()
+
+
+@dp.callback_query(AdminStates.waiting_promo_uses, F.data.startswith("adm:puses:"))
+async def cb_promo_uses(call: CallbackQuery, state: FSMContext):
+    max_uses = int(call.data.split(":")[-1])
+    data = await state.get_data()
+    code = data["code"]
+    reward = data["reward"]
+    await save_new_promo(code, reward, max_uses)
+    await state.clear()
+
+    uses_text = "♾ Неограниченно" if max_uses == -1 else f"{max_uses} чел."
+    await call.message.edit_text(
+        f"✅ <b>Промокод создан!</b>\n\n"
+        f"🔑 Код: <code>{code}</code>\n"
+        f"⭐️ Награда: <b>{int(reward) if reward.is_integer() else reward} ⭐️</b>\n"
+        f"👥 Лимит: <b>{uses_text}</b>",
+        parse_mode="HTML",
+        reply_markup=admin_main_kb(),
+    )
+    await call.answer()
+
+
+@dp.message(AdminStates.waiting_promo_uses)
+async def msg_promo_uses(message: Message, state: FSMContext):
+    try:
+        max_uses = int((message.text or "").strip())
+        if max_uses == 0 or max_uses < -1:
+            raise ValueError
+    except ValueError:
+        await message.answer("Напиши целое число (например: 10) или нажми кнопку выше:")
+        return
+    data = await state.get_data()
+    code = data["code"]
+    reward = data["reward"]
+    await save_new_promo(code, reward, max_uses)
+    await state.clear()
+
+    uses_text = "♾ Неограниченно" if max_uses == -1 else f"{max_uses} чел."
+    await message.answer(
+        f"✅ <b>Промокод создан!</b>\n\n"
+        f"🔑 Код: <code>{code}</code>\n"
+        f"⭐️ Награда: <b>{int(reward) if reward.is_integer() else reward} ⭐️</b>\n"
+        f"👥 Лимит: <b>{uses_text}</b>",
+        parse_mode="HTML",
+        reply_markup=admin_main_kb(),
+    )
+
+
+@dp.callback_query(F.data == "adm:list_promos")
+async def cb_list_promos(call: CallbackQuery):
+    if not is_admin_check(call.from_user.id, call.from_user.username or ""):
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT code, reward, max_uses, used_count FROM promocodes ORDER BY rowid DESC LIMIT 25")
+        rows = await cur.fetchall()
+
+    lines = ["📋 <b>Последние промокоды:</b>\n"]
+    for code, reward, max_uses, used in rows:
+        lim = "♾" if max_uses == -1 else str(max_uses)
+        r_str = int(reward) if float(reward).is_integer() else reward
+        lines.append(f"• <code>{code}</code> — <b>{r_str} ⭐️</b> ({used}/{lim})")
+
+    kb = InlineKeyboardBuilder()
+    kb.button(text="⬅️ Назад в админку", callback_data="adm:menu")
+    await call.message.edit_text("\n".join(lines), parse_mode="HTML", reply_markup=kb.as_markup())
+    await call.answer()
+
+
+# --- ПОДКРУТ ШАНСОВ ИГРОКУ ---
+
+@dp.callback_query(F.data == "adm:new_rig")
+async def cb_new_rig(call: CallbackQuery, state: FSMContext):
+    if not is_admin_check(call.from_user.id, call.from_user.username or ""):
+        return
+    await state.set_state(AdminStates.waiting_rig_username)
+    kb = InlineKeyboardBuilder()
+    kb.button(text="❌ Отмена", callback_data="adm:menu")
+    await call.message.edit_text(
+        "🎯 <b>Подкрут игроку (Шаг 1/2)</b>\n\n"
+        "Напиши <code>@username</code> игрока в Telegram (или его числовой ID).\n"
+        "<i>Важно: игрок должен хотя бы 1 раз зайти в бота.</i>",
+        parse_mode="HTML",
+        reply_markup=kb.as_markup(),
+    )
+    await call.answer()
+
+
+@dp.message(AdminStates.waiting_rig_username)
+async def step_rig_username(message: Message, state: FSMContext):
+    if not is_admin_check(message.from_user.id, message.from_user.username or ""):
+        return
+    raw = (message.text or "").strip().lstrip("@")
+    if not raw:
+        await message.answer("Напиши @username или ID игрока:")
+        return
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        if raw.isdigit():
+            cur = await db.execute("SELECT user_id, username, rig_mode FROM users WHERE user_id = ?", (int(raw),))
+        else:
+            cur = await db.execute("SELECT user_id, username, rig_mode FROM users WHERE LOWER(username) = ?", (raw.lower(),))
+        row = await cur.fetchone()
+
+    if not row:
+        await message.answer(
+            f"❌ Игрок <code>@{raw}</code> не найден в базе бота.\n"
+            "Пусть он сначала нажмёт /start в боте, и попробуй снова:",
+            parse_mode="HTML",
+        )
+        return
+
+    target_uid, target_uname, cur_mode = row[0], row[1] or str(row[0]), row[2] or "normal"
+    await state.clear()
+
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🔥 100% — Всё залетает", callback_data=f"adm:setrig:{target_uid}:win100")
+    kb.button(text="📈 +35% к шансу (сильный)", callback_data=f"adm:setrig:{target_uid}:boost35")
+    kb.button(text="📈 +15% к шансу (средний)", callback_data=f"adm:setrig:{target_uid}:boost15")
+    kb.button(text="⚖️ Обычный шанс (сброс)", callback_data=f"adm:setrig:{target_uid}:normal")
+    kb.button(text="💀 0% — Ничего не залетает", callback_data=f"adm:setrig:{target_uid}:lose0")
+    kb.button(text="⬅️ Назад в админку", callback_data="adm:menu")
+    kb.adjust(1)
+
+    await message.answer(
+        f"🎯 Игрок найден: <b>@{target_uname}</b> (ID: <code>{target_uid}</code>)\n"
+        f"Текущий режим: <code>{cur_mode}</code>\n\n"
+        "<b>Шаг 2/2:</b> Выбери режим подкрута:",
+        parse_mode="HTML",
+        reply_markup=kb.as_markup(),
+    )
+
+
+@dp.callback_query(F.data.startswith("adm:setrig:"))
+async def cb_set_rig(call: CallbackQuery):
+    if not is_admin_check(call.from_user.id, call.from_user.username or ""):
+        return
+    parts = call.data.split(":")
+    target_uid = int(parts[2])
+    mode = parts[3]
+
+    mode_names = {
+        "win100": "🔥 100% — Всё залетает",
+        "boost35": "📈 +35% к шансу",
+        "boost15": "📈 +15% к шансу",
+        "normal": "⚖️ Обычный шанс (без подкрута)",
+        "lose0": "💀 0% — Ничего не залетает",
+    }
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET rig_mode = ? WHERE user_id = ?", (mode, target_uid))
+        await db.commit()
+
+    await call.message.edit_text(
+        f"✅ <b>Подкрут применён!</b>\n\n"
+        f"👤 Игрок ID: <code>{target_uid}</code>\n"
+        f"🎛 Режим: <b>{mode_names.get(mode, mode)}</b>",
+        parse_mode="HTML",
+        reply_markup=admin_main_kb(),
+    )
+    await call.answer("Сохранено!")
 
 
 @dp.pre_checkout_query()
@@ -81,7 +544,7 @@ async def pre_checkout(query: PreCheckoutQuery):
 async def success_pay(message: Message):
     payload = message.successful_payment.invoice_payload
     user_id = message.from_user.id
-    await get_user_data(user_id)
+    await get_user_data(user_id, username=message.from_user.username or "")
     if payload.startswith("upg_topup_"):
         amount = int(payload.split("_")[-1])
         async with aiosqlite.connect(DB_PATH) as db:
@@ -123,7 +586,6 @@ APP_HTML = """<!DOCTYPE html>
     overflow-x: hidden;
   }
 
-  /* Новогодний атмосферный фон: гирлянда, сугробы, ёлки и падающий снег */
   .xmas-bg {
     position: fixed;
     inset: 0;
@@ -176,7 +638,7 @@ APP_HTML = """<!DOCTYPE html>
     position: fixed;
     inset: 0;
     pointer-events: none;
-    z-index: 50;
+    z-index: 60;
   }
 
   .app-wrap {
@@ -186,25 +648,24 @@ APP_HTML = """<!DOCTYPE html>
     margin: 0 auto;
   }
 
-  /* Верхняя шапка с кнопкой Профиль */
   .top-bar {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    background: rgba(12, 20, 40, 0.85);
+    background: rgba(12, 20, 40, 0.88);
     border: 1px solid rgba(148, 197, 255, 0.22);
     padding: 8px 10px;
     border-radius: 16px;
     margin-bottom: 12px;
     backdrop-filter: blur(12px);
+    gap: 6px;
   }
   .logo {
-    font-size: 15px;
+    font-size: 14px;
     font-weight: 900;
-    letter-spacing: 0.4px;
-    display: flex;
-    align-items: center;
-    gap: 4px;
+    letter-spacing: 0.3px;
+    cursor: pointer;
+    white-space: nowrap;
   }
   .logo span { color: #38bdf8; }
   .top-right {
@@ -213,38 +674,39 @@ APP_HTML = """<!DOCTYPE html>
     gap: 6px;
   }
   .profile-btn {
-    background: rgba(56, 189, 248, 0.16);
-    border: 1px solid rgba(56, 189, 248, 0.35);
+    background: rgba(56, 189, 248, 0.18);
+    border: 1px solid rgba(56, 189, 248, 0.42);
     color: #fff;
-    border-radius: 12px;
-    padding: 5px 10px;
+    border-radius: 11px;
+    padding: 5px 9px;
     font-size: 11px;
     font-weight: 900;
     cursor: pointer;
-    display: flex;
-    align-items: center;
-    gap: 4px;
+  }
+  .profile-btn.active {
+    background: linear-gradient(135deg, #2563eb, #0284c7);
+    border-color: #7dd3fc;
   }
   .bal-pill {
-    background: rgba(15, 23, 42, 0.9);
+    background: rgba(15, 23, 42, 0.92);
     border: 1px solid rgba(251, 191, 36, 0.35);
-    border-radius: 12px;
-    padding: 5px 9px;
+    border-radius: 11px;
+    padding: 4px 8px;
     font-size: 12px;
     font-weight: 900;
     color: #fbbf24;
     display: flex;
     align-items: center;
-    gap: 5px;
+    gap: 4px;
   }
   .plus-btn {
-    width: 24px;
-    height: 24px;
+    width: 20px;
+    height: 20px;
     border-radius: 50%;
     border: none;
     background: linear-gradient(135deg, #38bdf8, #2563eb);
     color: #fff;
-    font-size: 16px;
+    font-size: 14px;
     font-weight: 900;
     cursor: pointer;
     display: flex;
@@ -252,7 +714,6 @@ APP_HTML = """<!DOCTYPE html>
     justify-content: center;
   }
 
-  /* Блок выбранных предметов (Мой подарок -> Целевой подарок) */
   .duel-row {
     display: grid;
     grid-template-columns: 1fr auto 1fr;
@@ -267,7 +728,7 @@ APP_HTML = """<!DOCTYPE html>
     padding: 10px 6px;
     text-align: center;
     backdrop-filter: blur(10px);
-    min-height: 106px;
+    min-height: 110px;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -276,11 +737,11 @@ APP_HTML = """<!DOCTYPE html>
   .slot-card.active-left { border-color: rgba(56, 189, 248, 0.55); }
   .slot-card.active-right { border-color: rgba(34, 197, 94, 0.55); }
   .slot-card img { width: 46px; height: 46px; object-fit: contain; margin-bottom: 4px; }
-  .slot-card .s-title { font-size: 9px; font-weight: 900; text-transform: uppercase; max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .slot-emoji { font-size: 38px; line-height: 1.1; margin-bottom: 4px; }
+  .slot-card .s-title { font-size: 9px; font-weight: 900; text-transform: uppercase; max-width: 115px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .slot-card .s-price { font-size: 11px; font-weight: 900; color: #fbbf24; margin-top: 2px; }
   .duel-arrow { font-size: 18px; font-weight: 900; color: #38bdf8; }
 
-  /* Колесо апгрейда со стрелкой */
   .wheel-wrap {
     position: relative;
     width: 214px;
@@ -312,8 +773,6 @@ APP_HTML = """<!DOCTYPE html>
     border: 2px solid rgba(148, 197, 255, 0.18);
     z-index: 2;
   }
-
-  /* Вращающаяся стрелка */
   .arrow-rotor {
     position: absolute;
     inset: 0;
@@ -360,7 +819,6 @@ APP_HTML = """<!DOCTYPE html>
   }
   .btn-upgrade:disabled { opacity: 0.45; cursor: not-allowed; }
 
-  /* Переключатель категорий: Инвентарь / Магазин / Цели апгрейда */
   .tabs-bar {
     display: grid;
     grid-template-columns: 1fr 1fr 1fr;
@@ -388,11 +846,34 @@ APP_HTML = """<!DOCTYPE html>
     box-shadow: 0 2px 10px rgba(37, 99, 235, 0.45);
   }
 
+  .filter-pills {
+    display: flex;
+    gap: 6px;
+    margin-bottom: 10px;
+  }
+  .f-pill {
+    flex: 1;
+    border: 1px solid rgba(148, 197, 255, 0.22);
+    background: rgba(15, 23, 42, 0.75);
+    color: #94a3b8;
+    font-size: 10px;
+    font-weight: 900;
+    padding: 6px;
+    border-radius: 9px;
+    cursor: pointer;
+  }
+  .f-pill.active {
+    border-color: #fbbf24;
+    color: #fbbf24;
+    background: rgba(251, 191, 36, 0.12);
+  }
+
   .panel {
     background: rgba(12, 20, 40, 0.82);
     border: 1px solid rgba(148, 197, 255, 0.18);
     border-radius: 18px;
     padding: 12px;
+    margin-bottom: 12px;
     backdrop-filter: blur(12px);
   }
   .gifts-grid {
@@ -412,22 +893,40 @@ APP_HTML = """<!DOCTYPE html>
     flex-direction: column;
     align-items: center;
     justify-content: space-between;
+    position: relative;
   }
-  .gift-card:active { transform: scale(0.96); }
+  .gift-card.nft-border {
+    border-color: rgba(168, 85, 247, 0.42);
+    background: radial-gradient(circle at 50% 20%, rgba(168, 85, 247, 0.18), rgba(15, 25, 48, 0.95));
+  }
   .gift-card.selected {
     border-color: #38bdf8;
-    background: rgba(56, 189, 248, 0.18);
-    box-shadow: 0 0 12px rgba(56, 189, 248, 0.3);
+    background: rgba(56, 189, 248, 0.2);
   }
   .gift-card.selected-target {
     border-color: #22c55e;
-    background: rgba(34, 197, 94, 0.18);
-    box-shadow: 0 0 12px rgba(34, 197, 94, 0.3);
+    background: rgba(34, 197, 94, 0.2);
+  }
+  .nft-tag {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    background: linear-gradient(135deg, #a855f7, #6366f1);
+    color: #fff;
+    font-size: 7px;
+    font-weight: 900;
+    padding: 2px 5px;
+    border-radius: 5px;
   }
   .gift-card img {
-    width: 48px;
-    height: 48px;
+    width: 46px;
+    height: 46px;
     object-fit: contain;
+    margin-bottom: 4px;
+  }
+  .card-emoji {
+    font-size: 36px;
+    line-height: 1.15;
     margin-bottom: 4px;
   }
   .gift-card .g-name {
@@ -446,71 +945,210 @@ APP_HTML = """<!DOCTYPE html>
     padding: 2px 7px;
     border-radius: 6px;
   }
+  .mini-actions {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-top: 6px;
+  }
+  .act-btn {
+    width: 100%;
+    border: none;
+    border-radius: 7px;
+    padding: 5px 2px;
+    font-size: 9px;
+    font-weight: 900;
+    cursor: pointer;
+    color: #fff;
+  }
+  .act-upgrade { background: linear-gradient(135deg, #22c55e, #16a34a); }
+  .act-sell { background: rgba(245, 158, 11, 0.25); border: 1px solid rgba(245, 158, 11, 0.45); color: #fcd34d; }
+  .act-withdraw { background: rgba(56, 189, 248, 0.22); border: 1px solid rgba(56, 189, 248, 0.45); color: #7dd3fc; }
   .buy-mini-btn {
     margin-top: 5px;
     width: 100%;
     border: none;
     border-radius: 7px;
-    padding: 4px 0;
+    padding: 5px 0;
     background: linear-gradient(135deg, #38bdf8, #2563eb);
     color: #fff;
     font-size: 9px;
     font-weight: 900;
     cursor: pointer;
   }
-  .sell-mini-btn {
-    margin-top: 5px;
-    width: 100%;
-    border: none;
-    border-radius: 7px;
-    padding: 4px 0;
-    background: rgba(239, 68, 68, 0.25);
-    border: 1px solid rgba(239, 68, 68, 0.45);
-    color: #fca5a5;
-    font-size: 9px;
-    font-weight: 900;
-    cursor: pointer;
-  }
 
-  /* Модалка Профиля */
-  .modal-bg {
-    position: fixed;
-    inset: 0;
-    background: rgba(4, 9, 20, 0.85);
-    backdrop-filter: blur(8px);
-    z-index: 120;
-    display: none;
+  .prof-header-card {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 12px;
+  }
+  .prof-avatar {
+    width: 60px;
+    height: 60px;
+    border-radius: 50%;
+    background: linear-gradient(135deg, #38bdf8, #2563eb);
+    border: 2px solid #7dd3fc;
+    display: flex;
     align-items: center;
     justify-content: center;
-    padding: 16px;
+    font-size: 24px;
+    font-weight: 900;
+    overflow: hidden;
+    flex-shrink: 0;
   }
-  .modal-card {
-    background: linear-gradient(180deg, #102042 0%, #091226 100%);
-    border: 1px solid rgba(56, 189, 248, 0.4);
-    border-radius: 22px;
-    padding: 18px;
-    max-width: 380px;
+  .prof-avatar img { width: 100%; height: 100%; object-fit: cover; }
+  .stats-two-col {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .stat-tile {
+    background: rgba(15, 25, 48, 0.9);
+    border: 1px solid rgba(148, 197, 255, 0.2);
+    border-radius: 14px;
+    padding: 10px;
+    text-align: center;
+  }
+  .stat-tile .lbl { font-size: 10px; font-weight: 800; color: #94a3b8; text-transform: uppercase; }
+  .stat-tile .val { font-size: 18px; font-weight: 900; color: #fbbf24; margin-top: 3px; }
+  .stat-tile .val.cyan { color: #38bdf8; }
+
+  .promo-row {
+    display: flex;
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .clean-input {
     width: 100%;
-    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.75);
+    background: rgba(8, 14, 28, 0.95);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    border-radius: 10px;
+    padding: 9px 11px;
+    color: #fff;
+    font-size: 12px;
+    font-weight: 800;
+    outline: none;
+    user-select: text;
   }
+  .promo-btn {
+    background: linear-gradient(135deg, #22c55e, #16a34a);
+    border: none;
+    border-radius: 10px;
+    padding: 0 14px;
+    color: #fff;
+    font-size: 11px;
+    font-weight: 900;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .ref-box {
+    background: rgba(10, 17, 34, 0.85);
+    border: 1px dashed rgba(56, 189, 248, 0.45);
+    border-radius: 12px;
+    padding: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 8px;
+  }
+  .ref-link-text {
+    font-size: 11px;
+    color: #cbd5e1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .copy-btn {
+    background: linear-gradient(135deg, #38bdf8, #2563eb);
+    border: none;
+    border-radius: 8px;
+    padding: 6px 10px;
+    color: #fff;
+    font-size: 10px;
+    font-weight: 900;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .daily-drum-wrap {
+    position: relative;
+    width: 100%;
+    height: 92px;
+    background: rgba(8, 13, 26, 0.92);
+    border: 1px solid rgba(251, 191, 36, 0.35);
+    border-radius: 14px;
+    overflow: hidden;
+    margin: 10px 0;
+  }
+  .drum-pin-top {
+    position: absolute;
+    top: 0;
+    left: 50%;
+    transform: translateX(-50%);
+    border-left: 7px solid transparent;
+    border-right: 7px solid transparent;
+    border-top: 9px solid #fbbf24;
+    z-index: 10;
+  }
+  .drum-pin-bot {
+    position: absolute;
+    bottom: 0;
+    left: 50%;
+    transform: translateX(-50%);
+    border-left: 7px solid transparent;
+    border-right: 7px solid transparent;
+    border-bottom: 9px solid #fbbf24;
+    z-index: 10;
+  }
+  .daily-tape {
+    display: flex;
+    align-items: center;
+    height: 100%;
+    will-change: transform;
+  }
+  .drum-slot {
+    width: 84px;
+    height: 76px;
+    margin: 0 4px;
+    border-radius: 12px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: radial-gradient(circle, rgba(56, 189, 248, 0.2), rgba(15, 23, 42, 0.95));
+  }
+  .drum-slot.star-win {
+    background: radial-gradient(circle, rgba(251, 191, 36, 0.32), rgba(24, 18, 8, 0.95));
+    border-color: rgba(251, 191, 36, 0.5);
+  }
+  .drum-slot img { width: 42px; height: 42px; object-fit: contain; }
+  .drum-slot .star-num { font-size: 17px; font-weight: 900; color: #fbbf24; }
+  .drum-slot .sub-txt { font-size: 8px; font-weight: 900; color: #cbd5e1; margin-top: 2px; }
+
   .topup-grid {
     display: grid;
-    grid-template-columns: repeat(2, 1fr);
-    gap: 8px;
-    margin: 12px 0 14px;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 6px;
+    margin-top: 8px;
   }
   .topup-item {
     background: rgba(56, 189, 248, 0.14);
     border: 1px solid rgba(56, 189, 248, 0.35);
-    border-radius: 12px;
-    padding: 11px 8px;
+    border-radius: 10px;
+    padding: 8px 4px;
     text-align: center;
-    font-size: 13px;
+    font-size: 11px;
     font-weight: 900;
     color: #fbbf24;
     cursor: pointer;
   }
-  .topup-item:active { transform: scale(0.97); }
 
   .toast {
     position: fixed;
@@ -547,80 +1185,124 @@ APP_HTML = """<!DOCTYPE html>
 
 <div class="toast" id="toast"></div>
 
-<!-- Модальное окно Профиля и Пополнения -->
-<div class="modal-bg" id="profileModal">
-  <div class="modal-card">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
-      <div style="font-size:16px;font-weight:900;">👤 ПРОФИЛЬ ИГРОКА</div>
-      <button onclick="closeProfile()" style="background:none;border:none;color:#94a3b8;font-size:20px;font-weight:900;cursor:pointer;">✕</button>
-    </div>
-
-    <div style="background:rgba(15,23,42,0.85);border:1px solid rgba(255,255,255,0.1);border-radius:14px;padding:12px;margin-bottom:12px;">
-      <div style="font-size:15px;font-weight:900;" id="profUserName">Игрок</div>
-      <div style="font-size:12px;color:#94a3b8;margin-top:4px;">ID: <span id="profUserId">0</span></div>
-      <div style="font-size:13px;font-weight:900;color:#fbbf24;margin-top:6px;">Баланс: <span id="profBal">100</span> ⭐️</div>
-      <div style="font-size:12px;color:#38bdf8;margin-top:2px;">Подарков в инвентаре: <span id="profInvCount">1</span> шт.</div>
-    </div>
-
-    <div style="font-size:11px;font-weight:900;color:#cbd5e1;letter-spacing:0.5px;">ПОПОЛНИТЬ ЗВЁЗДЫ (TELEGRAM STARS):</div>
-    <div class="topup-grid">
-      <div class="topup-item" onclick="buyStars(50)">+50 ⭐️</div>
-      <div class="topup-item" onclick="buyStars(150)">+150 ⭐️</div>
-      <div class="topup-item" onclick="buyStars(500)">+500 ⭐️</div>
-      <div class="topup-item" onclick="buyStars(1500)">+1500 ⭐️</div>
-    </div>
-
-    <button class="btn-upgrade" style="margin-bottom:0;background:linear-gradient(135deg,#2563eb,#1d4ed8);" onclick="closeProfile()">ЗАКРЫТЬ</button>
-  </div>
-</div>
-
 <div class="app-wrap">
-  <!-- Верхняя панель -->
   <div class="top-bar">
-    <div class="logo">🎄 UPGRADER<span>GIFT</span></div>
+    <div class="logo" onclick="showMainView()">🎄 UPGRADER<span>GIFT</span></div>
     <div class="top-right">
-      <button class="profile-btn" onclick="openProfile()">👤 Профиль</button>
+      <button class="profile-btn" id="topProfBtn" onclick="toggleProfileView()">👤 Профиль</button>
       <div class="bal-pill">
-        <span id="starsVal">100</span> ⭐️
-        <button class="plus-btn" onclick="openProfile()">+</button>
+        <span id="starsVal">50</span> ⭐️
+        <button class="plus-btn" onclick="openProfileView()">+</button>
       </div>
     </div>
   </div>
 
-  <!-- Сравнение: Твой подарок -> Целевой подарок -->
-  <div class="duel-row">
-    <div class="slot-card active-left" id="leftSlot">
-      <div style="font-size:11px;color:#94a3b8;font-weight:800;">Выбери подарок из инвентаря</div>
+  <!-- ================= ЭКРАН 1: АПГРЕЙДЕР И МАГАЗИН ================= -->
+  <div id="mainScreen">
+    <div class="duel-row">
+      <div class="slot-card active-left" id="leftSlot"></div>
+      <div class="duel-arrow">➔</div>
+      <div class="slot-card active-right" id="rightSlot"></div>
     </div>
-    <div class="duel-arrow">➔</div>
-    <div class="slot-card active-right" id="rightSlot">
-      <div style="font-size:11px;color:#94a3b8;font-weight:800;">Выбери цель апгрейда</div>
+
+    <div class="wheel-wrap">
+      <div class="wheel-ring" id="wheelRing"></div>
+      <div class="arrow-rotor" id="arrowRotor">
+        <div class="arrow-pointer"></div>
+      </div>
+      <div class="wheel-inner">
+        <div style="font-size:27px;font-weight:900;color:#22c55e;" id="chanceText">0.0%</div>
+        <div style="font-size:10px;color:#94a3b8;font-weight:900;letter-spacing:0.5px;" id="multText">КОЭФ. x0.00</div>
+      </div>
+    </div>
+
+    <button class="btn-upgrade" id="upgBtn" onclick="runUpgrade()">⚡ УЛУЧШИТЬ ПОДАРОК</button>
+
+    <div class="tabs-bar">
+      <button class="tab-btn active" id="tab-inv" onclick="switchTab('inv')">🎒 Инвентарь (<span id="invBadge">1</span>)</button>
+      <button class="tab-btn" id="tab-target" onclick="switchTab('target')">🎯 Цель</button>
+      <button class="tab-btn" id="tab-shop" onclick="switchTab('shop')">🛒 Магазин</button>
+    </div>
+
+    <div class="filter-pills" id="subFilterBar" style="display:none;">
+      <button class="f-pill active" id="flt-all" onclick="setSubFilter('all')">ВСЕ</button>
+      <button class="f-pill" id="flt-std" onclick="setSubFilter('std')">🎁 ОБЫЧНЫЕ (15–100 ⭐️)</button>
+      <button class="f-pill" id="flt-nft" onclick="setSubFilter('nft')">💎 NFT ПОДАРКИ</button>
+    </div>
+
+    <div class="panel">
+      <div class="gifts-grid" id="mainGrid"></div>
     </div>
   </div>
 
-  <!-- Колесо со стрелкой -->
-  <div class="wheel-wrap">
-    <div class="wheel-ring" id="wheelRing"></div>
-    <div class="arrow-rotor" id="arrowRotor">
-      <div class="arrow-pointer"></div>
+  <!-- ================= ЭКРАН 2: ПРОФИЛЬ ИГРОКА ================= -->
+  <div id="profileScreen" style="display:none;">
+    <button onclick="showMainView()" style="background:rgba(15,23,42,0.85);border:1px solid rgba(148,197,255,0.25);color:#fff;padding:7px 14px;border-radius:10px;font-size:11px;font-weight:900;cursor:pointer;margin-bottom:10px;">← НАЗАД К АПГРЕЙДЕРУ</button>
+
+    <div class="panel">
+      <div class="prof-header-card">
+        <div class="prof-avatar" id="profAvatarBox">🐺</div>
+        <div>
+          <div style="font-size:17px;font-weight:900;" id="profFullName">Игрок</div>
+          <div style="font-size:12px;color:#38bdf8;font-weight:800;" id="profUsername">@player</div>
+          <div style="font-size:10px;color:#94a3b8;margin-top:2px;">ID: <span id="profIdText">0</span></div>
+        </div>
+      </div>
+
+      <div class="stats-two-col">
+        <div class="stat-tile">
+          <div class="lbl">Ваши звёзды</div>
+          <div class="val"><span id="profStarsBig">50</span> ⭐️</div>
+        </div>
+        <div class="stat-tile">
+          <div class="lbl">Ваши рефералы</div>
+          <div class="val cyan"><span id="profRefsBig">0</span> чел.</div>
+        </div>
+      </div>
+
+      <div style="font-size:11px;font-weight:900;color:#cbd5e1;margin-top:4px;">🎟 ВВЕСТИ ПРОМОКОД НА ЗВЁЗДЫ:</div>
+      <div class="promo-row">
+        <input type="text" class="clean-input" id="promoCodeInput" placeholder="Например: WINTER15">
+        <button class="promo-btn" onclick="activatePromo()">АКТИВИРОВАТЬ</button>
+      </div>
+
+      <div style="font-size:11px;font-weight:900;color:#cbd5e1;margin-top:12px;">РЕФЕРАЛЬНАЯ ССЫЛКА (+15 ⭐️ ЗА ДРУГА):</div>
+      <div class="ref-box">
+        <div class="ref-link-text" id="refLinkText">https://t.me/UpgraderGiftGame_bot?start=ref_0</div>
+        <button class="copy-btn" onclick="copyRefLink()">КОПИРОВАТЬ</button>
+      </div>
+
+      <div style="font-size:11px;font-weight:900;color:#cbd5e1;margin-top:12px;">ПОПОЛНИТЬ БАЛАНС ЗВЁЗД:</div>
+      <div class="topup-grid">
+        <div class="topup-item" onclick="buyStars(50)">+50 ⭐️</div>
+        <div class="topup-item" onclick="buyStars(150)">+150 ⭐️</div>
+        <div class="topup-item" onclick="buyStars(500)">+500 ⭐️</div>
+        <div class="topup-item" onclick="buyStars(1500)">+1500 ⭐️</div>
+      </div>
     </div>
-    <div class="wheel-inner">
-      <div style="font-size:27px;font-weight:900;color:#22c55e;" id="chanceText">0.0%</div>
-      <div style="font-size:10px;color:#94a3b8;font-weight:900;letter-spacing:0.5px;" id="multText">КОЭФ. x0.00</div>
+
+    <div class="panel">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <span style="font-size:13px;font-weight:900;">🎡 ЕЖЕДНЕВНЫЙ БАРАБАН</span>
+        <span style="font-size:10px;font-weight:900;color:#fbbf24;">РАЗ В 24 ЧАСА</span>
+      </div>
+      <div style="font-size:11px;color:#94a3b8;margin-top:3px;">
+        Крути барабан и забирай от <b>1 ⭐️</b> до <b>8 ⭐️</b> каждый день!
+      </div>
+
+      <div class="daily-drum-wrap">
+        <div class="drum-pin-top"></div>
+        <div class="drum-pin-bot"></div>
+        <div class="daily-tape" id="dailyTape"></div>
+      </div>
+
+      <button class="btn-upgrade" id="dailySpinBtn" style="margin-bottom:0;" onclick="spinDailyBonus()">🎁 КРУТИТЬ БАРАБАН</button>
     </div>
-  </div>
 
-  <button class="btn-upgrade" id="upgBtn" onclick="runUpgrade()">⚡ УЛУЧШИТЬ ПОДАРОК</button>
-
-  <!-- Выбор категорий: Инвентарь / Цель / Магазин -->
-  <div class="tabs-bar">
-    <button class="tab-btn active" id="tab-inv" onclick="switchTab('inv')">🎒 Инвентарь (<span id="invBadge">1</span>)</button>
-    <button class="tab-btn" id="tab-target" onclick="switchTab('target')">🎯 Цель</button>
-    <button class="tab-btn" id="tab-shop" onclick="switchTab('shop')">🛒 Магазин</button>
-  </div>
-
-  <div class="panel">
-    <div class="gifts-grid" id="mainGrid"></div>
+    <div class="panel">
+      <div style="font-size:13px;font-weight:900;margin-bottom:10px;">🎒 ВАШ ИНВЕНТАРЬ (<span id="profInvCount">1</span>)</div>
+      <div class="gifts-grid" id="profileInvGrid"></div>
+    </div>
   </div>
 </div>
 
@@ -629,75 +1311,88 @@ const tg = window.Telegram.WebApp;
 tg.ready();
 tg.expand();
 
-const tgUser = tg.initDataUnsafe?.user || { id: 999999, first_name: "Игрок" };
-document.getElementById("profUserName").innerText = tgUser.first_name || "Игрок";
-document.getElementById("profUserId").innerText = tgUser.id;
+const tgUser = tg.initDataUnsafe?.user || { id: 999999, first_name: "Игрок", username: "" };
+const refUrl = `https://t.me/UpgraderGiftGame_bot?start=ref_${tgUser.id}`;
 
-// Полная база классических подарков Telegram (без скинов, от самых дешёвых)
-const CLASSIC_GIFTS = [
-  { id: "bdaycandle", name: "B-DAY CANDLE", price: 15, img: "https://nft.fragment.com/gift/bdaycandle-1.medium.jpg" },
-  { id: "deskcalendar", name: "DESK CALENDAR", price: 18, img: "https://nft.fragment.com/gift/deskcalendar-1.medium.jpg" },
-  { id: "homemadecake", name: "HOMEMADE CAKE", price: 25, img: "https://nft.fragment.com/gift/homemadecake-1.medium.jpg" },
-  { id: "lolpop", name: "LOL POP", price: 30, img: "https://nft.fragment.com/gift/lolpop-1.medium.jpg" },
-  { id: "candycane", name: "CANDY CANE", price: 35, img: "https://nft.fragment.com/gift/candycane-1.medium.jpg" },
-  { id: "santahat", name: "SANTA HAT", price: 45, img: "https://nft.fragment.com/gift/santahat-1.medium.jpg" },
-  { id: "xmasstocking", name: "XMAS STOCKING", price: 50, img: "https://nft.fragment.com/gift/xmasstocking-1.medium.jpg" },
-  { id: "jinglebells", name: "JINGLE BELLS", price: 60, img: "https://nft.fragment.com/gift/jinglebells-1.medium.jpg" },
-  { id: "snowmittens", name: "SNOW MITTENS", price: 75, img: "https://nft.fragment.com/gift/snowmittens-1.medium.jpg" },
-  { id: "gingercookie", name: "GINGER COOKIE", price: 85, img: "https://nft.fragment.com/gift/gingercookie-1.medium.jpg" },
-  { id: "partysparkler", name: "PARTY SPARKLER", price: 95, img: "https://nft.fragment.com/gift/partysparkler-1.medium.jpg" },
-  { id: "chillflame", name: "CHILL FLAME", price: 110, img: "https://nft.fragment.com/gift/chillflame-1.medium.jpg" },
-  { id: "snakebox", name: "SNAKE BOX", price: 130, img: "https://nft.fragment.com/gift/snakebox-1.medium.jpg" },
-  { id: "lunarsnake", name: "LUNAR SNAKE", price: 150, img: "https://nft.fragment.com/gift/lunarsnake-1.medium.jpg" },
-  { id: "spyagaric", name: "SPY AGARIC", price: 175, img: "https://nft.fragment.com/gift/spyagaric-1.medium.jpg" },
-  { id: "hexpot", name: "HEX POT", price: 210, img: "https://nft.fragment.com/gift/hexpot-1.medium.jpg" },
-  { id: "jellybunny", name: "JELLY BUNNY", price: 250, img: "https://nft.fragment.com/gift/jellybunny-1.medium.jpg" },
-  { id: "evileye", name: "EVIL EYE", price: 300, img: "https://nft.fragment.com/gift/evileye-1.medium.jpg" },
-  { id: "tamagadget", name: "TAMA GADGET", price: 360, img: "https://nft.fragment.com/gift/tamagadget-1.medium.jpg" },
-  { id: "starnotepad", name: "STAR NOTEPAD", price: 420, img: "https://nft.fragment.com/gift/starnotepad-1.medium.jpg" },
-  { id: "lovecandle", name: "LOVE CANDLE", price: 500, img: "https://nft.fragment.com/gift/lovecandle-1.medium.jpg" },
-  { id: "cookieheart", name: "COOKIE HEART", price: 580, img: "https://nft.fragment.com/gift/cookieheart-1.medium.jpg" },
-  { id: "snowglobe", name: "SNOW GLOBE", price: 690, img: "https://nft.fragment.com/gift/snowglobe-1.medium.jpg" },
-  { id: "sleighbell", name: "SLEIGH BELL", price: 820, img: "https://nft.fragment.com/gift/sleighbell-1.medium.jpg" },
-  { id: "swagbag", name: "SWAG BAG", price: 950, img: "https://nft.fragment.com/gift/swagbag-1.medium.jpg" },
-  { id: "eternalrose", name: "ETERNAL ROSE", price: 1150, img: "https://nft.fragment.com/gift/eternalrose-1.medium.jpg" },
-  { id: "trappedheart", name: "TRAPPED HEART", price: 1400, img: "https://nft.fragment.com/gift/trappedheart-1.medium.jpg" },
-  { id: "skullflower", name: "SKULL FLOWER", price: 1750, img: "https://nft.fragment.com/gift/skullflower-1.medium.jpg" },
-  { id: "electricskull", name: "ELECTRIC SKULL", price: 2200, img: "https://nft.fragment.com/gift/electricskull-1.medium.jpg" },
-  { id: "voodoodoll", name: "VOODOO DOLL", price: 2800, img: "https://nft.fragment.com/gift/voodoodoll-1.medium.jpg" },
-  { id: "sharptongue", name: "SHARP TONGUE", price: 3500, img: "https://nft.fragment.com/gift/sharptongue-1.medium.jpg" },
-  { id: "kissedfrog", name: "KISSED FROG", price: 4200, img: "https://nft.fragment.com/gift/kissedfrog-1.medium.jpg" },
-  { id: "iongem", name: "ION GEM", price: 6000, img: "https://nft.fragment.com/gift/iongem-1.medium.jpg" },
-  { id: "toybear", name: "TOY BEAR", price: 8500, img: "https://nft.fragment.com/gift/toybear-1.medium.jpg" },
-  { id: "scaredcat", name: "SCARED CAT", price: 12000, img: "https://nft.fragment.com/gift/scaredcat-1.medium.jpg" },
-  { id: "preciouspeach", name: "PRECIOUS PEACH", price: 18000, img: "https://nft.fragment.com/gift/preciouspeach-1.medium.jpg" },
-  { id: "durovscap", name: "DUROV'S CAP", price: 26000, img: "https://nft.fragment.com/gift/durovscap-1.medium.jpg" },
-  { id: "plushpepe", name: "PLUSH PEPE", price: 50000, img: "https://nft.fragment.com/gift/plushpepe-1.medium.jpg" }
+document.getElementById("profFullName").innerText = [tgUser.first_name, tgUser.last_name].filter(Boolean).join(" ") || "Игрок";
+document.getElementById("profUsername").innerText = tgUser.username ? `@${tgUser.username}` : "Без юзернейма";
+document.getElementById("profIdText").innerText = tgUser.id;
+document.getElementById("refLinkText").innerText = refUrl;
+
+if (tgUser.photo_url) {
+  document.getElementById("profAvatarBox").innerHTML = `<img src="${tgUser.photo_url}">`;
+} else if (tgUser.first_name) {
+  document.getElementById("profAvatarBox").innerText = tgUser.first_name[0].toUpperCase();
+}
+
+const STANDARD_GIFTS = [
+  { id: "heart_15", name: "СЕРДЕЧКО", price: 15, isNft: false, emoji: "❤️", img: "" },
+  { id: "bear_15", name: "МИШКА", price: 15, isNft: false, emoji: "🧸", img: "" },
+  { id: "box_25", name: "ПОДАРОК", price: 25, isNft: false, emoji: "🎁", img: "" },
+  { id: "rose_25", name: "РОЗА", price: 25, isNft: false, emoji: "🌹", img: "" },
+  { id: "cake_50", name: "ТОРТИК", price: 50, isNft: false, emoji: "🎂", img: "" },
+  { id: "bouquet_50", name: "БУКЕТ ЦВЕТОВ", price: 50, isNft: false, emoji: "💐", img: "" },
+  { id: "rocket_50", name: "РАКЕТА", price: 50, isNft: false, emoji: "🚀", img: "" },
+  { id: "champagne_50", name: "ШАМПАНСКОЕ", price: 50, isNft: false, emoji: "🍾", img: "" },
+  { id: "trophy_100", name: "КУБОК", price: 100, isNft: false, emoji: "🏆", img: "" },
+  { id: "ring_100", name: "КОЛЬЦО", price: 100, isNft: false, emoji: "💍", img: "" },
+  { id: "diamond_100", name: "БРИЛЛИАНТ", price: 100, isNft: false, emoji: "💎", img: "" }
 ];
 
+const NFT_GIFTS = [
+  { id: "bdaycandle", name: "B-DAY CANDLE", price: 1500, isNft: true, emoji: "", img: "https://nft.fragment.com/gift/bdaycandle-1.medium.jpg" },
+  { id: "lolpop", name: "LOL POP", price: 1800, isNft: true, emoji: "", img: "https://nft.fragment.com/gift/lolpop-1.medium.jpg" },
+  { id: "homemadecake", name: "HOMEMADE CAKE", price: 2200, isNft: true, emoji: "", img: "https://nft.fragment.com/gift/homemadecake-1.medium.jpg" },
+  { id: "chillflame", name: "CHILL FLAME", price: 2800, isNft: true, emoji: "", img: "https://nft.fragment.com/gift/chillflame-1.medium.jpg" },
+  { id: "hexpot", name: "HEX POT", price: 3500, isNft: true, emoji: "", img: "https://nft.fragment.com/gift/hexpot-1.medium.jpg" },
+  { id: "trappedheart", name: "TRAPPED HEART", price: 6500, isNft: true, emoji: "", img: "https://nft.fragment.com/gift/trappedheart-1.medium.jpg" },
+  { id: "electricskull", name: "ELECTRIC SKULL", price: 9500, isNft: true, emoji: "", img: "https://nft.fragment.com/gift/electricskull-1.medium.jpg" },
+  { id: "kissedfrog", name: "KISSED FROG", price: 16000, isNft: true, emoji: "", img: "https://nft.fragment.com/gift/kissedfrog-1.medium.jpg" },
+  { id: "iongem", name: "ION GEM", price: 24000, isNft: true, emoji: "", img: "https://nft.fragment.com/gift/iongem-1.medium.jpg" },
+  { id: "scaredcat", name: "SCARED CAT", price: 38000, isNft: true, emoji: "", img: "https://nft.fragment.com/gift/scaredcat-1.medium.jpg" },
+  { id: "preciouspeach", name: "PRECIOUS PEACH", price: 55000, isNft: true, emoji: "", img: "https://nft.fragment.com/gift/preciouspeach-1.medium.jpg" },
+  { id: "durovscap", name: "DUROV'S CAP", price: 70000, isNft: true, emoji: "", img: "https://nft.fragment.com/gift/durovscap-1.medium.jpg" },
+  { id: "plushpepe", name: "PLUSH PEPE", price: 95000, isNft: true, emoji: "", img: "https://nft.fragment.com/gift/plushpepe-1.medium.jpg" }
+];
+
+const ALL_GIFTS = [...STANDARD_GIFTS, ...NFT_GIFTS];
+
 let state = {
-  stars: 100,
-  inventory: [CLASSIC_GIFTS[2]], // Стартовый подарок Homemade Cake
+  stars: 50,
+  inventory: [STANDARD_GIFTS[0]],
+  referrals: 0,
+  dailyCd: 0,
   selectedInvIdx: 0,
-  selectedTargetId: "chillflame",
+  selectedTargetId: "ring_100",
   activeTab: "inv",
-  spinning: false
+  subFilter: "all",
+  spinning: false,
+  dailySpinning: false,
+  inProfile: false
 };
+
+function renderMedia(item, isSlot = false) {
+  if (item.img) return `<img src="${item.img}">`;
+  return `<div class="${isSlot ? 'slot-emoji' : 'card-emoji'}">${item.emoji || '🎁'}</div>`;
+}
 
 function notify(text) {
   const t = document.getElementById("toast");
   t.innerText = text;
   t.style.display = "block";
   clearTimeout(window._t);
-  window._t = setTimeout(() => { t.style.display = "none"; }, 2400);
+  window._t = setTimeout(() => { t.style.display = "none"; }, 2800);
 }
 
 async function loadState() {
   try {
-    const r = await fetch(`/api/state?user_id=${tgUser.id}`);
+    const uname = encodeURIComponent(tgUser.username || "");
+    const r = await fetch(`/api/state?user_id=${tgUser.id}&username=${uname}`);
     const d = await r.json();
     state.stars = d.stars;
     state.inventory = d.inventory || [];
+    state.referrals = d.referrals || 0;
+    state.dailyCd = d.daily_cd || 0;
     if (state.selectedInvIdx >= state.inventory.length) state.selectedInvIdx = 0;
     refreshAll();
   } catch (e) {
@@ -705,7 +1400,7 @@ async function loadState() {
   }
 }
 
-async function saveState() {
+async function saveState(dailyUsed = false) {
   try {
     await fetch("/api/state", {
       method: "POST",
@@ -713,26 +1408,79 @@ async function saveState() {
       body: JSON.stringify({
         user_id: tgUser.id,
         stars: state.stars,
-        inventory: state.inventory
+        inventory: state.inventory,
+        daily_used: dailyUsed
       })
     });
   } catch (e) {}
 }
 
-function openProfile() {
-  document.getElementById("profBal").innerText = state.stars;
-  document.getElementById("profInvCount").innerText = state.inventory.length;
-  document.getElementById("profileModal").style.display = "flex";
+function openProfileView() {
+  state.inProfile = true;
+  document.getElementById("mainScreen").style.display = "none";
+  document.getElementById("profileScreen").style.display = "block";
+  document.getElementById("topProfBtn").classList.add("active");
+  buildDailyTape();
+  refreshAll();
 }
 
-function closeProfile() {
-  document.getElementById("profileModal").style.display = "none";
+function showMainView() {
+  state.inProfile = false;
+  document.getElementById("profileScreen").style.display = "none";
+  document.getElementById("mainScreen").style.display = "block";
+  document.getElementById("topProfBtn").classList.remove("active");
+  refreshAll();
+}
+
+function toggleProfileView() {
+  if (state.inProfile) showMainView();
+  else openProfileView();
+}
+
+function copyRefLink() {
+  navigator.clipboard?.writeText(refUrl);
+  notify("📋 Реферальная ссылка скопирована!");
+}
+
+async function activatePromo() {
+  const input = document.getElementById("promoCodeInput");
+  const code = (input.value || "").trim().toUpperCase();
+  if (!code) {
+    notify("Введи промокод!");
+    return;
+  }
+  try {
+    const res = await fetch("/api/promo", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: tgUser.id, code })
+    });
+    const d = await res.json();
+    if (d.ok) {
+      state.stars = d.stars;
+      input.value = "";
+      refreshAll();
+      notify(`🎉 Промокод активирован! +${d.reward} ⭐️`);
+    } else {
+      notify(d.error || "Ошибка промокода");
+    }
+  } catch (e) {
+    notify("Ошибка соединения");
+  }
 }
 
 function switchTab(tab) {
   state.activeTab = tab;
   document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
   document.getElementById(`tab-${tab}`).classList.add("active");
+  document.getElementById("subFilterBar").style.display = (tab === "target" || tab === "shop") ? "flex" : "none";
+  renderGrid();
+}
+
+function setSubFilter(flt) {
+  state.subFilter = flt;
+  document.querySelectorAll(".f-pill").forEach(p => p.classList.remove("active"));
+  document.getElementById(`flt-${flt}`).classList.add("active");
   renderGrid();
 }
 
@@ -742,12 +1490,26 @@ function getSelectedInvItem() {
 }
 
 function getSelectedTargetItem() {
-  return CLASSIC_GIFTS.find(g => g.id === state.selectedTargetId) || CLASSIC_GIFTS[11];
+  return ALL_GIFTS.find(g => g.id === state.selectedTargetId) || STANDARD_GIFTS[9];
 }
 
 function updateSlotsAndWheel() {
   document.getElementById("starsVal").innerText = state.stars;
+  document.getElementById("profStarsBig").innerText = state.stars;
+  document.getElementById("profRefsBig").innerText = state.referrals;
   document.getElementById("invBadge").innerText = state.inventory.length;
+  document.getElementById("profInvCount").innerText = state.inventory.length;
+
+  const dailyBtn = document.getElementById("dailySpinBtn");
+  if (state.dailyCd > 0) {
+    const hrs = Math.floor(state.dailyCd / 3600);
+    const mins = Math.floor((state.dailyCd % 3600) / 60);
+    dailyBtn.innerText = `⏳ ДОСТУПНО ЧЕРЕЗ ${hrs} Ч. ${mins} МИН.`;
+    dailyBtn.disabled = true;
+  } else if (!state.dailySpinning) {
+    dailyBtn.innerText = "🎁 КРУТИТЬ БАРАБАН (1–8 ⭐️)";
+    dailyBtn.disabled = false;
+  }
 
   const invItem = getSelectedInvItem();
   const targetItem = getSelectedTargetItem();
@@ -755,7 +1517,7 @@ function updateSlotsAndWheel() {
   const leftEl = document.getElementById("leftSlot");
   if (invItem) {
     leftEl.innerHTML = `
-      <img src="${invItem.img}">
+      ${renderMedia(invItem, true)}
       <div class="s-title">${invItem.name}</div>
       <div class="s-price">${invItem.price} ⭐️</div>
     `;
@@ -765,7 +1527,7 @@ function updateSlotsAndWheel() {
 
   const rightEl = document.getElementById("rightSlot");
   rightEl.innerHTML = `
-    <img src="${targetItem.img}">
+    ${renderMedia(targetItem, true)}
     <div class="s-title">${targetItem.name}</div>
     <div class="s-price">${targetItem.price} ⭐️</div>
   `;
@@ -777,17 +1539,23 @@ function updateSlotsAndWheel() {
     return 0;
   }
 
-  let chance = (invItem.price / targetItem.price) * 92;
-  if (chance > 82) chance = 82;
-  if (chance < 1) chance = 1;
+  let displayChance = (invItem.price / targetItem.price) * 85;
+  if (displayChance > 80) displayChance = 80;
+  if (displayChance < 1.2) displayChance = 1.2;
 
   const mult = (targetItem.price / invItem.price).toFixed(2);
-  document.getElementById("chanceText").innerText = chance.toFixed(1) + "%";
+  document.getElementById("chanceText").innerText = displayChance.toFixed(1) + "%";
   document.getElementById("multText").innerText = `КОЭФ. x${mult}`;
 
-  const deg = (chance / 100) * 360;
+  const deg = (displayChance / 100) * 360;
   document.getElementById("wheelRing").style.background = `conic-gradient(#22c55e 0deg ${deg}deg, #16223b ${deg}deg 360deg)`;
-  return chance;
+  return displayChance;
+}
+
+function getFilteredList() {
+  if (state.subFilter === "std") return STANDARD_GIFTS;
+  if (state.subFilter === "nft") return NFT_GIFTS;
+  return ALL_GIFTS;
 }
 
 function renderGrid() {
@@ -801,31 +1569,57 @@ function renderGrid() {
           <button class="buy-mini-btn" style="padding:10px;font-size:11px;" onclick="switchTab('shop')">ПЕРЕЙТИ В МАГАЗИН 🛒</button>
         </div>
       `;
-      return;
+    } else {
+      grid.innerHTML = state.inventory.map((item, idx) => `
+        <div class="gift-card ${item.isNft ? 'nft-border' : ''} ${idx === state.selectedInvIdx ? 'selected' : ''}" onclick="selectInv(${idx})">
+          ${item.isNft ? '<div class="nft-tag">NFT</div>' : ''}
+          ${renderMedia(item)}
+          <div class="g-name">${item.name}</div>
+          <div class="g-price">${item.price} ⭐️</div>
+          <div class="mini-actions">
+            <button class="act-btn act-sell" onclick="event.stopPropagation(); sellGift(${idx})">Продать</button>
+          </div>
+        </div>
+      `).join("");
     }
-    grid.innerHTML = state.inventory.map((item, idx) => `
-      <div class="gift-card ${idx === state.selectedInvIdx ? 'selected' : ''}" onclick="selectInv(${idx})">
-        <img src="${item.img}">
-        <div class="g-name">${item.name}</div>
-        <div class="g-price">${item.price} ⭐️</div>
-        <button class="sell-mini-btn" onclick="event.stopPropagation(); sellGift(${idx})">Продать</button>
-      </div>
-    `).join("");
   } else if (state.activeTab === "target") {
-    grid.innerHTML = CLASSIC_GIFTS.map(g => `
-      <div class="gift-card ${g.id === state.selectedTargetId ? 'selected-target' : ''}" onclick="selectTarget('${g.id}')">
-        <img src="${g.img}">
+    const list = getFilteredList();
+    grid.innerHTML = list.map(g => `
+      <div class="gift-card ${g.isNft ? 'nft-border' : ''} ${g.id === state.selectedTargetId ? 'selected-target' : ''}" onclick="selectTarget('${g.id}')">
+        ${g.isNft ? '<div class="nft-tag">NFT</div>' : ''}
+        ${renderMedia(g)}
         <div class="g-name">${g.name}</div>
         <div class="g-price">${g.price} ⭐️</div>
       </div>
     `).join("");
   } else if (state.activeTab === "shop") {
-    grid.innerHTML = CLASSIC_GIFTS.map(g => `
-      <div class="gift-card" onclick="buyGift('${g.id}')">
-        <img src="${g.img}">
+    const list = getFilteredList();
+    grid.innerHTML = list.map(g => `
+      <div class="gift-card ${g.isNft ? 'nft-border' : ''}" onclick="buyGift('${g.id}')">
+        ${g.isNft ? '<div class="nft-tag">NFT</div>' : ''}
+        ${renderMedia(g)}
         <div class="g-name">${g.name}</div>
         <div class="g-price">${g.price} ⭐️</div>
         <button class="buy-mini-btn">КУПИТЬ</button>
+      </div>
+    `).join("");
+  }
+
+  const profGrid = document.getElementById("profileInvGrid");
+  if (!state.inventory.length) {
+    profGrid.innerHTML = `<div style="grid-column:span 3;text-align:center;font-size:12px;color:#94a3b8;padding:12px;">Инвентарь пуст</div>`;
+  } else {
+    profGrid.innerHTML = state.inventory.map((item, idx) => `
+      <div class="gift-card ${item.isNft ? 'nft-border' : ''}">
+        ${item.isNft ? '<div class="nft-tag">NFT</div>' : ''}
+        ${renderMedia(item)}
+        <div class="g-name">${item.name}</div>
+        <div class="g-price">${item.price} ⭐️</div>
+        <div class="mini-actions">
+          <button class="act-btn act-upgrade" onclick="upgradeFromProfile(${idx})">⚡ Улучшить</button>
+          <button class="act-btn act-sell" onclick="sellGift(${idx})">💰 Продать</button>
+          <button class="act-btn act-withdraw" onclick="withdrawGift(${idx})">📤 Вывести</button>
+        </div>
       </div>
     `).join("");
   }
@@ -834,6 +1628,46 @@ function renderGrid() {
 function refreshAll() {
   updateSlotsAndWheel();
   renderGrid();
+}
+
+function upgradeFromProfile(idx) {
+  state.selectedInvIdx = idx;
+  state.activeTab = "inv";
+  showMainView();
+  notify("Подарок выбран для апгрейда!");
+}
+
+async function withdrawGift(idx) {
+  const item = state.inventory[idx];
+  if (!item) return;
+
+  state.inventory.splice(idx, 1);
+  if (state.selectedInvIdx >= state.inventory.length) state.selectedInvIdx = 0;
+  refreshAll();
+  await saveState();
+
+  notify("⏳ Отправляем подарок в Telegram...");
+  try {
+    const res = await fetch("/api/withdraw", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        user_id: tgUser.id,
+        username: tgUser.username || tgUser.first_name || "Игрок",
+        gift_name: item.name,
+        gift_price: item.price,
+        gift_emoji: item.emoji || "🎁"
+      })
+    });
+    const d = await res.json();
+    if (d.sent) {
+      notify(`✅ Подарок ${item.name} отправлен тебе в чат с ботом!`);
+    } else {
+      notify(`📤 Заявка на вывод ${item.name} принята!`);
+    }
+  } catch (e) {
+    notify(`📤 Заявка на вывод ${item.name} отправлена!`);
+  }
 }
 
 function selectInv(idx) {
@@ -850,7 +1684,7 @@ function selectTarget(id) {
 
 function buyGift(id) {
   if (state.spinning) return;
-  const gift = CLASSIC_GIFTS.find(g => g.id === id);
+  const gift = ALL_GIFTS.find(g => g.id === id);
   if (!gift) return;
   if (state.stars < gift.price) {
     notify("Недостаточно ⭐️! Пополни баланс в Профиле");
@@ -876,7 +1710,7 @@ function sellGift(idx) {
   saveState();
 }
 
-function runUpgrade() {
+async function runUpgrade() {
   if (state.spinning) return;
   const invItem = getSelectedInvItem();
   const targetItem = getSelectedTargetItem();
@@ -892,19 +1726,41 @@ function runUpgrade() {
     return;
   }
 
-  const chance = updateSlotsAndWheel();
-  // Забираем старый подарок из инвентаря перед прокруткой
+  const displayChance = updateSlotsAndWheel();
+  state.spinning = true;
+  document.getElementById("upgBtn").disabled = true;
+
+  let isWin = false;
+  try {
+    const res = await fetch("/api/upgrade", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        user_id: tgUser.id,
+        inv_idx: state.selectedInvIdx,
+        target_id: targetItem.id,
+        target_name: targetItem.name,
+        target_price: targetItem.price,
+        target_is_nft: !!targetItem.isNft,
+        target_emoji: targetItem.emoji || "",
+        target_img: targetItem.img || "",
+        display_chance: displayChance
+      })
+    });
+    const d = await res.json();
+    isWin = !!d.win;
+    state._pendingInventory = d.inventory;
+  } catch (e) {
+    isWin = false;
+  }
+
   state.inventory.splice(state.selectedInvIdx, 1);
   if (state.selectedInvIdx >= state.inventory.length) state.selectedInvIdx = 0;
   refreshAll();
 
-  state.spinning = true;
-  document.getElementById("upgBtn").disabled = true;
-
-  const isWin = (Math.random() * 100) < chance;
-  const winDeg = (chance / 100) * 360;
+  const winDeg = (displayChance / 100) * 360;
   const stopAngle = isWin
-    ? (Math.random() * (winDeg - 6) + 3)
+    ? (Math.random() * Math.max(2, winDeg - 6) + 2)
     : (winDeg + 6 + Math.random() * (360 - winDeg - 12));
 
   const totalRotation = 360 * 6 + stopAngle;
@@ -921,16 +1777,95 @@ function runUpgrade() {
     state.spinning = false;
     document.getElementById("upgBtn").disabled = false;
 
-    if (isWin) {
+    if (Array.isArray(state._pendingInventory)) {
+      state.inventory = state._pendingInventory;
+      state._pendingInventory = null;
+    } else if (isWin) {
       state.inventory.unshift({ ...targetItem });
-      state.selectedInvIdx = 0;
+    }
+    state.selectedInvIdx = 0;
+
+    if (isWin) {
       notify(`🎉 УСПЕХ! Выигран ${targetItem.name} (${targetItem.price} ⭐️)!`);
     } else {
       notify("💥 Не повезло! Подарок сгорел");
     }
     refreshAll();
-    saveState();
   }, 3750);
+}
+
+const STAR_PRIZES = [1, 2, 4, 8];
+
+function buildDailyTape(forcedStar = null) {
+  const tape = document.getElementById("dailyTape");
+  tape.style.transition = "none";
+  tape.style.transform = "translateX(0px)";
+
+  let html = "";
+  for (let i = 0; i < 42; i++) {
+    if (i === 34 && forcedStar !== null) {
+      html += `
+        <div class="drum-slot star-win">
+          <div class="star-num">+${forcedStar} ⭐️</div>
+          <div class="sub-txt">БОНУС</div>
+        </div>
+      `;
+    } else if (i % 2 === 0) {
+      const g = NFT_GIFTS[Math.floor(Math.random() * NFT_GIFTS.length)];
+      html += `
+        <div class="drum-slot">
+          <img src="${g.img}">
+          <div class="sub-txt">${g.name}</div>
+        </div>
+      `;
+    } else {
+      const s = STAR_PRIZES[Math.floor(Math.random() * STAR_PRIZES.length)];
+      html += `
+        <div class="drum-slot star-win">
+          <div class="star-num">+${s} ⭐️</div>
+          <div class="sub-txt">ЗВЁЗДЫ</div>
+        </div>
+      `;
+    }
+  }
+  tape.innerHTML = html;
+}
+
+function spinDailyBonus() {
+  if (state.dailySpinning) return;
+  if (state.dailyCd > 0) {
+    notify("Барабан доступен раз в 24 часа!");
+    return;
+  }
+
+  const weightedPool = [1, 1, 1, 2, 2, 2, 4, 4, 8];
+  const wonStars = weightedPool[Math.floor(Math.random() * weightedPool.length)];
+
+  state.dailySpinning = true;
+  state.dailyCd = 86400;
+  const btn = document.getElementById("dailySpinBtn");
+  btn.disabled = true;
+  btn.innerText = "🎡 КРУТИМ...";
+
+  buildDailyTape(wonStars);
+
+  const slotWidth = 92;
+  const centerView = document.querySelector(".daily-drum-wrap").offsetWidth / 2;
+  const offset = (34 * slotWidth) + (slotWidth / 2) - centerView + (Math.random() * 16 - 8);
+
+  requestAnimationFrame(() => {
+    const tape = document.getElementById("dailyTape");
+    tape.style.transition = "transform 4.1s cubic-bezier(0.12, 0.85, 0.18, 1)";
+    tape.style.transform = `translateX(-${offset}px)`;
+  });
+
+  setTimeout(() => {
+    state.dailySpinning = false;
+    state.stars = Math.round((state.stars + wonStars) * 100) / 100;
+    refreshAll();
+    saveState(true);
+    notify(`🎉 Выпало +${wonStars} ⭐️ в ежедневном барабане!`);
+  }, 4300);
 }
 
 async function buyStars(amount) {
@@ -941,7 +1876,6 @@ async function buyStars(amount) {
       tg.openInvoice(d.link, (status) => {
         if (status === "paid") {
           state.stars += amount;
-          document.getElementById("profBal").innerText = state.stars;
           refreshAll();
           notify(`✅ Баланс пополнен на +${amount} ⭐️!`);
         }
@@ -954,7 +1888,6 @@ async function buyStars(amount) {
   }
 }
 
-/* Анимация падающего снега на фоне */
 (function initSnow() {
   const canvas = document.getElementById("snowCanvas");
   const ctx = canvas.getContext("2d");
@@ -996,6 +1929,7 @@ async function buyStars(amount) {
   drawSnow();
 })();
 
+buildDailyTape();
 loadState();
 </script>
 </body>
@@ -1009,7 +1943,8 @@ async def handle_index(request):
 
 async def api_get_state(request):
     uid = int(request.query.get("user_id", 0))
-    data = await get_user_data(uid)
+    uname = request.query.get("username", "")
+    data = await get_user_data(uid, username=uname)
     return web.json_response(data)
 
 
@@ -1018,14 +1953,159 @@ async def api_set_state(request):
     uid = int(body.get("user_id", 0))
     stars = float(body.get("stars", 0))
     inv = json.dumps(body.get("inventory", []))
+    daily_used = bool(body.get("daily_used", False))
+
     await get_user_data(uid)
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
             "UPDATE users SET stars = ?, inventory = ? WHERE user_id = ?",
             (round(stars, 2), inv, uid),
         )
+        if daily_used:
+            await db.execute(
+                "UPDATE users SET last_daily_spin = ? WHERE user_id = ?",
+                (int(time.time()), uid),
+            )
         await db.commit()
     return web.json_response({"ok": True})
+
+
+async def api_upgrade(request):
+    body = await request.json()
+    uid = int(body.get("user_id", 0))
+    inv_idx = int(body.get("inv_idx", 0))
+    display_chance = float(body.get("display_chance", 0))
+    target_is_nft = bool(body.get("target_is_nft", False))
+    target_price = float(body.get("target_price", 0))
+
+    target_item = {
+        "id": body.get("target_id", ""),
+        "name": body.get("target_name", ""),
+        "price": target_price,
+        "isNft": target_is_nft,
+        "emoji": body.get("target_emoji", ""),
+        "img": body.get("target_img", ""),
+    }
+
+    data = await get_user_data(uid)
+    inv = data["inventory"]
+    rig_mode = data["rig_mode"]
+
+    if 0 <= inv_idx < len(inv):
+        inv.pop(inv_idx)
+
+    # Расчёт результата с учётом подкрута админа
+    if rig_mode == "lose0":
+        is_win = False
+    elif rig_mode == "win100":
+        is_win = True
+    else:
+        can_win_item = (not target_is_nft and target_price <= 100)
+        if not can_win_item:
+            is_win = False
+        else:
+            effective_chance = display_chance
+            if rig_mode == "boost35":
+                effective_chance = min(98.0, display_chance + 35.0)
+            elif rig_mode == "boost15":
+                effective_chance = min(95.0, display_chance + 15.0)
+            is_win = (random.random() * 100.0) < effective_chance
+
+    if is_win:
+        inv.insert(0, target_item)
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET inventory = ? WHERE user_id = ?", (json.dumps(inv), uid))
+        await db.commit()
+
+    return web.json_response({"ok": True, "win": is_win, "inventory": inv})
+
+
+async def api_promo(request):
+    body = await request.json()
+    uid = int(body.get("user_id", 0))
+    code = str(body.get("code", "")).strip().upper()
+    if uid <= 0 or not code:
+        return web.json_response({"ok": False, "error": "Некорректный промокод"})
+
+    await get_user_data(uid)
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT reward, max_uses, used_count FROM promocodes WHERE code = ?", (code,))
+        row = await cur.fetchone()
+        if not row:
+            return web.json_response({"ok": False, "error": "Такого промокода нет"})
+
+        reward, max_uses, used_count = float(row[0]), int(row[1]), int(row[2])
+        if max_uses != -1 and used_count >= max_uses:
+            return web.json_response({"ok": False, "error": "Лимит активаций исчерпан"})
+
+        cur2 = await db.execute("SELECT 1 FROM promo_activations WHERE user_id = ? AND code = ?", (uid, code))
+        if await cur2.fetchone():
+            return web.json_response({"ok": False, "error": "Ты уже активировал этот код"})
+
+        await db.execute("INSERT INTO promo_activations (user_id, code) VALUES (?, ?)", (uid, code))
+        await db.execute("UPDATE promocodes SET used_count = used_count + 1 WHERE code = ?", (code,))
+        await db.execute("UPDATE users SET stars = ROUND(stars + ?, 2) WHERE user_id = ?", (reward, uid))
+        await db.commit()
+
+        cur3 = await db.execute("SELECT stars FROM users WHERE user_id = ?", (uid,))
+        new_stars = round(float((await cur3.fetchone())[0]), 2)
+
+    return web.json_response({"ok": True, "reward": reward, "stars": new_stars})
+
+
+async def api_withdraw(request):
+    body = await request.json()
+    uid = int(body.get("user_id", 0))
+    uname = body.get("username", "Игрок")
+    gname = body.get("gift_name", "Подарок")
+    gprice = int(body.get("gift_price", 0))
+    gemoji = body.get("gift_emoji", "🎁")
+
+    if not TELEGRAM_GIFT_IDS:
+        await refresh_telegram_gifts()
+
+    real_gift_id = TELEGRAM_GIFT_IDS.get((gemoji, gprice))
+    sent_ok = False
+    fail_reason = ""
+
+    if real_gift_id and uid > 0:
+        try:
+            await bot.send_gift(
+                user_id=uid,
+                gift_id=real_gift_id,
+                text="🎁 Ваш подарок из UpgraderGift!",
+            )
+            sent_ok = True
+        except Exception as e:
+            fail_reason = str(e)
+            logging.warning(f"Не удалось авто-отправить подарок {gname} для {uid}: {e}")
+
+    if sent_ok:
+        try:
+            await bot.send_message(
+                chat_id=uid,
+                text=f"🎁 Подарок <b>{gname}</b> ({gprice} ⭐️) успешно отправлен на ваш аккаунт Telegram!",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+    elif ADMIN_CHAT_ID:
+        try:
+            await bot.send_message(
+                chat_id=ADMIN_CHAT_ID,
+                text=(
+                    f"📤 <b>ЗАЯВКА НА РУЧНОЙ ВЫВОД ПОДАРКА</b>\n\n"
+                    f"👤 Игрок: @{uname} (ID: <code>{uid}</code>)\n"
+                    f"🎁 Подарок: <b>{gname}</b> ({gprice} ⭐️)\n"
+                    f"ℹ️ Причина авто-отправки: <code>{fail_reason or 'нужен ручной перевод'}</code>"
+                ),
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+
+    return web.json_response({"ok": True, "sent": sent_ok})
 
 
 async def api_invoice(request):
@@ -1046,6 +2126,9 @@ async def start_web():
     app.router.add_get("/", handle_index)
     app.router.add_get("/api/state", api_get_state)
     app.router.add_post("/api/state", api_set_state)
+    app.router.add_post("/api/upgrade", api_upgrade)
+    app.router.add_post("/api/promo", api_promo)
+    app.router.add_post("/api/withdraw", api_withdraw)
     app.router.add_get("/api/invoice", api_invoice)
     runner = web.AppRunner(app)
     await runner.setup()
@@ -1056,6 +2139,7 @@ async def start_web():
 
 async def main():
     await init_db()
+    await refresh_telegram_gifts()
     await start_web()
     await bot.set_chat_menu_button(
         menu_button=MenuButtonWebApp(text="⚡ Upgrader", web_app=WebAppInfo(url=WEBAPP_URL))
