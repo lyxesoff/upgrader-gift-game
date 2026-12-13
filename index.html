@@ -46,6 +46,7 @@
 </div>
 
 <div class="app-wrap">
+  <div id="connectionNote" role="status" class="preset-hint">Загрузка профиля…</div>
   <header class="top-bar panel">
     <button class="logo" onclick="showMainView()" aria-label="Главная"><svg class="ico bolt" aria-hidden="true"><use href="#i-bolt"/></svg> <span>UPGRADER<em>GIFT</em></span></button>
     <button class="profile-btn" id="topProfBtn" onclick="toggleProfileView()" aria-label="Профиль или игра"><svg class="ico user" aria-hidden="true"><use href="#i-user"/></svg> <span>Профиль</span></button>
@@ -87,6 +88,7 @@
 
     <button class="btn-upgrade" id="upgBtn" onclick="runUpgrade()" disabled>⚡ Выбери предмет и цель</button>
 
+    <button id="previewSpin" class="preset-btn" style="width:100%;margin-top:8px;padding:10px" onclick="previewUpgrade()">Тест вращения · без ставки и приза</button>
     <div class="tabs-bar">
       <button class="tab-btn active" id="tab-inv" onclick="switchTab('inv')">Инвентарь (<span id="invBadge">0</span>)</button>
       <button class="tab-btn" id="tab-target" onclick="switchTab('target')">Цель</button>
@@ -205,6 +207,7 @@ async function api(url, options={}, key=operationId()) {
     try {
       const response = await fetch(url,{...options,headers,signal:controller.signal,cache:"no-store"});
       if (response.status===401) return {json:async()=>({ok:false,error:"Перезапусти приложение в Telegram"})};
+      if (response.status===403) return {json:async()=>({ok:false,error:"Закрытая проверка. Доступ есть только у владельца бота."})};
       if (!response.ok) throw Error("Проверяем состояние операции");
       const result = await response.json();
       return {json:async()=>result};
@@ -244,7 +247,7 @@ const PRESET_DEFS = [
 ];
 
 let state = {
-  readVersion:0, availableNft:new Set(),
+  profileFailed:false, readVersion:0, availableNft:new Set(),
   stars: 0,
   depositedStars: 0,
   inventory: [],
@@ -323,12 +326,15 @@ function buyCustomStars() {
 }
 
 async function loadState() {
+  const version = ++state.readVersion;
+  const note = document.getElementById("connectionNote");
   try {
-    const version = ++state.readVersion;
     const r = await api("/api/state");
     const d = await r.json();
     if (version !== state.readVersion) return;
     if (d.error) throw Error(d.error);
+    state.profileFailed = false;
+    note.hidden = true;
     state.availableRegular = d.available_regular ? new Set(d.available_regular) : null;
     state.isOwner = d.is_owner === true;
     state.availableNft = new Set(d.available_nft || []);
@@ -344,8 +350,12 @@ async function loadState() {
     autoFixTargetIfNeeded();
     refreshAll();
   } catch (e) {
+    if (version !== state.readVersion) return;
+    state.profileFailed = true;
     refreshAll();
-    notify(e.message || "Не удалось обновить данные");
+    note.hidden = false;
+    note.textContent = e.message || "Не удалось обновить данные";
+
   }
 }
 
@@ -820,6 +830,10 @@ function renderGrid() {
 function refreshAll() {
   updateSlotsAndWheel();
   renderGrid();
+  if (state.profileFailed) {
+    for (const id of ["starsVal","profStarsBig","profDepBig"]) document.getElementById(id).innerText = "—";
+    for (const id of ["upgBtn","dailySpinBtn"]) document.getElementById(id).disabled = true;
+  }
 }
 
 function upgradeFromProfile(idx) {
@@ -912,6 +926,7 @@ async function buyGift(id) {
     return;
   }
 
+  let synced = false;
   state.upgradingLock = true;
   try {
     const res = await api("/api/buy", {
@@ -924,17 +939,20 @@ async function buyGift(id) {
       notify(d.error || "Ошибка покупки");
       return;
     }
+    state.readVersion++;
+    state.dopProgress = d.dop_progress ?? state.dopProgress;
     state.stars = d.stars;
     state.inventory = d.inventory || [];
     state.selectedInvIdx = 0;
     autoFixTargetIfNeeded();
     notify(`Куплено: ${gift.name} (${gift.price} ⭐️)`);
-    refreshAll();
+    synced = !gift.isNft;
   } catch (e) {
     notify("Ошибка соединения");
   } finally {
     state.upgradingLock = false;
-    await loadState();
+    if (!synced) await loadState();
+    else refreshAll();
   }
 }
 
@@ -943,6 +961,7 @@ async function sellGift(idx) {
   const item = state.inventory[idx];
   if (!item) return;
 
+  let synced = false;
   state.upgradingLock = true;
   try {
     const res = await api("/api/sell", {
@@ -955,22 +974,58 @@ async function sellGift(idx) {
       notify(d.error || "Ошибка продажи");
       return;
     }
+    state.readVersion++;
+    state.dopProgress = d.dop_progress ?? state.dopProgress;
     state.stars = d.stars;
     state.inventory = d.inventory || [];
     if (state.selectedInvIdx >= state.inventory.length) state.selectedInvIdx = 0;
     autoFixTargetIfNeeded();
     notify(`Продано: +${d.sold_price} ⭐️`);
-    refreshAll();
+    synced = !item.isNft;
   } catch (e) {
     notify("Ошибка соединения");
   } finally {
     state.upgradingLock = false;
-    await loadState();
+    if (!synced) await loadState();
+    else refreshAll();
+  }
+}
+
+async function rotateArrow(desiredRotorAngle, skipMotion) {
+    const rotor = document.getElementById("arrowRotor");
+    const startDeg = state.currentRotorDeg % 360;
+    rotor.style.transition = "none";
+    rotor.style.transform = `rotate(${startDeg}deg)`;
+    void rotor.offsetWidth;
+
+    const deltaDeg = 360 * 7 + ((desiredRotorAngle - startDeg + 360) % 360);
+    const finalRotorDeg = startDeg + deltaDeg;
+
+    rotor.style.transition = skipMotion ? "none" : "transform 5.2s cubic-bezier(0.08, 0.88, 0.14, 1)";
+    rotor.style.transform = `rotate(${finalRotorDeg}deg)`;
+
+    state.currentRotorDeg = finalRotorDeg % 360;
+    if (!skipMotion) await new Promise(resolve=>setTimeout(resolve,5300));
+}
+
+// Animation only. No API request, wager, prize or stored round.
+async function previewUpgrade() {
+  if (state.spinning || state.upgradingLock || state.dailySpinning) return;
+  const button = document.getElementById("previewSpin");
+  const label = button.innerText;
+  button.disabled = state.upgradingLock = true;
+  button.innerText = "Тест · без списания и приза";
+  try {
+    await rotateArrow((state.currentRotorDeg + 137) % 360, false);
+  } finally {
+    button.disabled = state.upgradingLock = false;
+    button.innerText = label;
+    refreshAll();
   }
 }
 
 async function runUpgrade() {
-  if (state.spinning || state.upgradingLock || state.dailySpinning) return;
+  if (state.profileFailed || state.spinning || state.upgradingLock || state.dailySpinning) return;
   const invItem = getSelectedInvItem();
   const targetItem = getSelectedTargetItem();
 
@@ -988,6 +1043,7 @@ async function runUpgrade() {
   const displayChance = updateSlotsAndWheel();
   if (displayChance <= 0) return;
 
+  const key = operationId();
   state.spinning = true;
   state.upgradingLock = true;
   state._lockedChance = displayChance;
@@ -996,7 +1052,6 @@ async function runUpgrade() {
   upgBtn.innerText = "Вращение…";
 
 
-  const key = operationId();
   const storageKey = "round-" + tgUser.id;
   try {
     try { localStorage.setItem(storageKey,key); } catch {}
@@ -1017,21 +1072,19 @@ async function runUpgrade() {
     const targetCircleAngle = 180+side*distance;
     const desiredRotorAngle = ((targetCircleAngle - 180) % 360 + 360) % 360;
 
-    const rotor = document.getElementById("arrowRotor");
-    const startDeg = state.currentRotorDeg % 360;
-    rotor.style.transition = "none";
-    rotor.style.transform = `rotate(${startDeg}deg)`;
-    void rotor.offsetWidth;
-
-    const deltaDeg = 360 * 7 + ((desiredRotorAngle - startDeg + 360) % 360);
-    const finalRotorDeg = startDeg + deltaDeg;
-
-    rotor.style.transition = reducedMotion() ? "none" : "transform 5.2s cubic-bezier(0.08, 0.88, 0.14, 1)";
-    rotor.style.transform = `rotate(${finalRotorDeg}deg)`;
-
-    state.currentRotorDeg = finalRotorDeg % 360;
-    if (!reducedMotion()) await new Promise(resolve=>setTimeout(resolve,5300));
-    await recoverRound(key);
+    await rotateArrow(desiredRotorAngle, reducedMotion());
+    // The server already committed this round. Finalize is for lost replies only.
+    if (Array.isArray(round.inventory)) {
+      state.readVersion++;
+      state.inventory = round.inventory;
+      state.selectedInvIdx = 0;
+      state.stars = round.stars;
+      state.dopProgress = round.dop_progress ?? state.dopProgress;
+      try { localStorage.removeItem(storageKey); } catch {}
+      notify(round.win ? "Выигрыш: "+round.won_gift.name+" ("+round.won_gift.price+" ⭐)" : "Предмет сгорел");
+    } else {
+      await recoverRound(key);
+    }
   } catch(e) {
     notify("Проверяем результат…");
     await recoverRound(key).catch(()=>notify("Связь потеряна. Открой приложение повторно"));
@@ -1091,7 +1144,7 @@ function buildDailyTape(forcedOutcome = null) {
 }
 
 async function spinDailyBonus() {
-  if (state.dailySpinning || state.upgradingLock) return;
+  if (state.profileFailed || state.dailySpinning || state.upgradingLock) return;
   if (state.dailyCd > 0) {
     notify("Рулетка доступна раз в 24 часа");
     return;
