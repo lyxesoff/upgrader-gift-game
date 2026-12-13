@@ -1,11 +1,11 @@
 import asyncio
+import base64
 import json
 import logging
 import os
 import random
 import time
 import aiosqlite
-import asyncpg
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, CommandObject, Command
@@ -23,31 +23,37 @@ from aiogram.types import (
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9046903041:AAEzqkR1iKykzHv0RP9YndcAiulX4sMzYC0")
-BOT_USERNAME = os.getenv("BOT_USERNAME", "UpgraderGiftGame_bot")
-WEBAPP_URL = os.getenv("WEBAPP_URL", "https://upgrader-gift-game.onrender.com")
-ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "huylop")
-DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-DB_PATH = os.getenv("DB_PATH", "upgrader.db")
+BOT_USERNAME = "UpgraderGiftGame_bot"
+WEBAPP_URL = "https://upgrader-gift-game.onrender.com"
+ADMIN_USERNAME = "huylop"
+DB_PATH = "upgrader.db"
+
+# Опциональная авто-сохранёнка базы в репозиторий GitHub (если задать в Render Env)
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
+GITHUB_REPO = os.getenv("GITHUB_REPO", "lyxesoff/upgrader-gift-game").strip()
+GITHUB_BRANCH = os.getenv("GITHUB_BRANCH", "main").strip()
+GITHUB_DB_PATH = os.getenv("GITHUB_DB_PATH", "backups/upgrader.db").strip()
 
 WITHDRAW_MIN_REFERRALS = 4
 WITHDRAW_MIN_DEPOSIT = 25.0
 REF_SPIN_BONUS_STARS = 15.0
 
-INACTIVE_AFTER_SECONDS = int(os.getenv("INACTIVE_AFTER_SECONDS", str(24 * 3600)))
-REMINDER_COOLDOWN_SECONDS = int(os.getenv("REMINDER_COOLDOWN_SECONDS", str(24 * 3600)))
-REMINDER_CHECK_INTERVAL = int(os.getenv("REMINDER_CHECK_INTERVAL", str(6 * 3600)))
-
 logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
+ADMIN_CHAT_ID = int(os.getenv("ADMIN_ID", "0"))
 
-try:
-    ADMIN_CHAT_ID = int(os.getenv("ADMIN_ID", "0"))
-except ValueError:
-    ADMIN_CHAT_ID = 0
-
+# Обычные подарки Telegram: star_count -> список gift_id
 REGULAR_GIFTS_BY_STARS: dict[int, list[str]] = {}
-PG_POOL: asyncpg.Pool | None = None
+
+LIFETIME_CASE_REWARDS = [
+    {"type": "stars", "stars": 5, "label": "+5 ⭐️", "name": "5 ЗВЁЗД", "price": 5, "isNft": False, "emoji": "⭐️", "img": "", "weight": 35},
+    {"type": "stars", "stars": 10, "label": "+10 ⭐️", "name": "10 ЗВЁЗД", "price": 10, "isNft": False, "emoji": "🌟", "img": "", "weight": 30},
+    {"type": "gift", "stars": 0, "label": "МИШКА 15 ⭐️", "id": "bear_15", "name": "МИШКА", "price": 15, "isNft": False, "emoji": "🧸", "img": "", "weight": 18},
+    {"type": "gift", "stars": 0, "label": "ПОДАРОК 25 ⭐️", "id": "box_25", "name": "ПОДАРОК", "price": 25, "isNft": False, "emoji": "🎁", "img": "", "weight": 10},
+    {"type": "stars", "stars": 50, "label": "+50 ⭐️", "name": "50 ЗВЁЗД", "price": 50, "isNft": False, "emoji": "💫", "img": "", "weight": 5},
+    {"type": "gift", "stars": 0, "label": "B-DAY CANDLE", "id": "bdaycandle", "name": "B-DAY CANDLE", "price": 1500, "isNft": True, "emoji": "🕯️", "img": "https://fragments.tools/gifts/bdaycandle/thumb.webp", "weight": 2},
+]
 
 INITIAL_PROMOS = [
     ("SNOW15", 15, 50),
@@ -72,22 +78,6 @@ INITIAL_PROMOS = [
     ("LEGEND100", 100, 5),
 ]
 
-INACTIVE_REMINDER_TEMPLATES = [
-    (
-        "❄️ Привет! Давно не заходил в <b>UpgraderGift</b> — подарки сами себя не улучшат!\n\n"
-        "Пополняй баланс по промокоду <code>V1P</code> и получи <b>+5%</b> к звёздам.\n"
-        "Зелёная полоска внизу ждёт твой залёт!"
-    ),
-    (
-        "👀 Эй, давно тебя не было в <b>UpgraderGift</b>!\n\n"
-        "Залетай крутить апгрейды и фри-спин. При пополнении баланса вводи промокод <code>V1P</code> — забирай <b>+5%</b> сверху!"
-    ),
-    (
-        "🎁 Подарки заждались! Давно не заходил в игру?\n\n"
-        "Пополняй баланс с промокодом <code>V1P</code> (<b>+5%</b> бонус) и лови залёт на зелёной полоске внизу!"
-    ),
-]
-
 
 class AdminStates(StatesGroup):
     waiting_promo_code = State()
@@ -106,6 +96,44 @@ def is_admin_check(user_id: int, username: str = "") -> bool:
     return False
 
 
+async def sync_db_to_github():
+    if not GITHUB_TOKEN or not GITHUB_REPO or not os.path.exists(DB_PATH):
+        return
+    try:
+        import aiohttp
+        with open(DB_PATH, "rb") as f:
+            content_b64 = base64.b64encode(f.read()).decode("utf-8")
+
+        url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{GITHUB_DB_PATH}"
+        headers = {
+            "Authorization": f"Bearer {GITHUB_TOKEN}",
+            "Accept": "application/vnd.github+json",
+        }
+        async with aiohttp.ClientSession() as session:
+            sha = None
+            async with session.get(url, headers=headers, params={"ref": GITHUB_BRANCH}) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    sha = data.get("sha")
+
+            payload = {
+                "message": f"Sync database state ({int(time.time())})",
+                "content": content_b64,
+                "branch": GITHUB_BRANCH,
+            }
+            if sha:
+                payload["sha"] = sha
+
+            async with session.put(url, headers=headers, json=payload) as put_resp:
+                if put_resp.status in (200, 201):
+                    logging.info("База данных синхронизирована с репозиторием GitHub.")
+                else:
+                    txt = await put_resp.text()
+                    logging.warning(f"Не удалось синхронизировать с GitHub ({put_resp.status}): {txt}")
+    except Exception as e:
+        logging.warning(f"Ошибка при синхронизации с GitHub: {e}")
+
+
 async def refresh_telegram_gifts():
     try:
         res = await bot.get_available_gifts()
@@ -119,12 +147,9 @@ async def refresh_telegram_gifts():
             by_stars.setdefault(stars, []).append(g.id)
         REGULAR_GIFTS_BY_STARS.clear()
         REGULAR_GIFTS_BY_STARS.update(by_stars)
-        logging.info(
-            "Загружены обычные подарки по ценам: %s",
-            {k: len(v) for k, v in REGULAR_GIFTS_BY_STARS.items()},
-        )
+        logging.info(f"Загружены обычные подарки по ценам: { {k: len(v) for k, v in REGULAR_GIFTS_BY_STARS.items()} }")
     except Exception as e:
-        logging.error("Ошибка загрузки подарков Telegram API: %s", e)
+        logging.error(f"Ошибка загрузки подарков Telegram API: {e}")
 
 
 def pick_regular_gift_id(price: int) -> str | None:
@@ -133,98 +158,14 @@ def pick_regular_gift_id(price: int) -> str | None:
     candidates = [(s, ids) for s, ids in REGULAR_GIFTS_BY_STARS.items() if s <= price and ids]
     if not candidates:
         return None
-    _, best_ids = max(candidates, key=lambda x: x[0])
+    best_stars, best_ids = max(candidates, key=lambda x: x[0])
     return random.choice(best_ids)
 
 
-async def get_pg_pool() -> asyncpg.Pool:
-    global PG_POOL
-    if PG_POOL is None:
-        PG_POOL = await asyncpg.create_pool(
-            dsn=DATABASE_URL,
-            min_size=1,
-            max_size=8,
-            statement_cache_size=0,
-        )
-    return PG_POOL
-
-
 async def init_db():
-    now_ts = int(time.time())
-    if DATABASE_URL:
-        pool = await get_pg_pool()
-        async with pool.acquire() as conn:
-            await conn.execute(
-                f"""
-                CREATE TABLE IF NOT EXISTS users (
-                    user_id BIGINT PRIMARY KEY,
-                    username TEXT NOT NULL DEFAULT '',
-                    stars DOUBLE PRECISION NOT NULL DEFAULT 0,
-                    deposited_stars DOUBLE PRECISION NOT NULL DEFAULT 0,
-                    inventory TEXT NOT NULL DEFAULT '[]',
-                    referrer_id BIGINT DEFAULT NULL,
-                    ref_counted INTEGER NOT NULL DEFAULT 0,
-                    referrals_count INTEGER NOT NULL DEFAULT 0,
-                    last_daily_spin BIGINT NOT NULL DEFAULT 0,
-                    rig_mode TEXT NOT NULL DEFAULT 'normal',
-                    last_seen BIGINT NOT NULL DEFAULT {now_ts},
-                    last_reminder BIGINT NOT NULL DEFAULT 0
-                )
-                """
-            )
-            await conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS promocodes (
-                    code TEXT PRIMARY KEY,
-                    reward DOUBLE PRECISION NOT NULL,
-                    max_uses INTEGER NOT NULL,
-                    used_count INTEGER NOT NULL DEFAULT 0
-                )
-                """
-            )
-            await conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS promo_activations (
-                    user_id BIGINT NOT NULL,
-                    code TEXT NOT NULL,
-                    PRIMARY KEY (user_id, code)
-                )
-                """
-            )
-            for alter_sql in [
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS username TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS deposited_stars DOUBLE PRECISION NOT NULL DEFAULT 0",
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS inventory TEXT NOT NULL DEFAULT '[]'",
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS referrer_id BIGINT DEFAULT NULL",
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS ref_counted INTEGER NOT NULL DEFAULT 0",
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS referrals_count INTEGER NOT NULL DEFAULT 0",
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_daily_spin BIGINT NOT NULL DEFAULT 0",
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS rig_mode TEXT NOT NULL DEFAULT 'normal'",
-                f"ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen BIGINT NOT NULL DEFAULT {now_ts}",
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_reminder BIGINT NOT NULL DEFAULT 0",
-                "ALTER TABLE promocodes ADD COLUMN IF NOT EXISTS reward DOUBLE PRECISION NOT NULL DEFAULT 0",
-                "ALTER TABLE promocodes ADD COLUMN IF NOT EXISTS max_uses INTEGER NOT NULL DEFAULT 1",
-                "ALTER TABLE promocodes ADD COLUMN IF NOT EXISTS used_count INTEGER NOT NULL DEFAULT 0",
-            ]:
-                await conn.execute(alter_sql)
-
-            for code, reward, max_uses in INITIAL_PROMOS:
-                await conn.execute(
-                    """
-                    INSERT INTO promocodes (code, reward, max_uses, used_count)
-                    VALUES ($1, $2, $3, 0)
-                    ON CONFLICT (code) DO NOTHING
-                    """,
-                    code,
-                    float(reward),
-                    int(max_uses),
-                )
-        logging.info("База PostgreSQL (Supabase) подключена и готова!")
-        return
-
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
-            f"""
+            """
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
                 username TEXT NOT NULL DEFAULT '',
@@ -236,8 +177,7 @@ async def init_db():
                 referrals_count INTEGER NOT NULL DEFAULT 0,
                 last_daily_spin INTEGER NOT NULL DEFAULT 0,
                 rig_mode TEXT NOT NULL DEFAULT 'normal',
-                last_seen INTEGER NOT NULL DEFAULT {now_ts},
-                last_reminder INTEGER NOT NULL DEFAULT 0
+                lifetime_case_spun INTEGER NOT NULL DEFAULT 0
             )
             """
         )
@@ -269,13 +209,13 @@ async def init_db():
             "ALTER TABLE users ADD COLUMN referrals_count INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE users ADD COLUMN last_daily_spin INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE users ADD COLUMN rig_mode TEXT NOT NULL DEFAULT 'normal'",
-            f"ALTER TABLE users ADD COLUMN last_seen INTEGER NOT NULL DEFAULT {now_ts}",
-            "ALTER TABLE users ADD COLUMN last_reminder INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN lifetime_case_spun INTEGER NOT NULL DEFAULT 0",
         ]:
             try:
                 await db.execute(col_sql)
             except Exception:
                 pass
+
         for code, reward, max_uses in INITIAL_PROMOS:
             await db.execute(
                 "INSERT OR IGNORE INTO promocodes (code, reward, max_uses, used_count) VALUES (?, ?, ?, 0)",
@@ -286,91 +226,11 @@ async def init_db():
 
 async def get_user_data(user_id: int, username: str = "", ref_id: int | None = None) -> dict:
     clean_uname = username.lstrip("@").lower() if username else ""
-    now_ts = int(time.time())
-
-    if DATABASE_URL:
-        pool = await get_pg_pool()
-        async with pool.acquire() as conn:
-            row = await conn.fetchrow(
-                """
-                SELECT stars, inventory, referrals_count, last_daily_spin, rig_mode,
-                       username, deposited_stars, referrer_id, ref_counted
-                FROM users WHERE user_id = $1
-                """,
-                user_id,
-            )
-            if not row:
-                valid_ref = ref_id if (ref_id and ref_id != user_id) else None
-                if valid_ref:
-                    ref_exists = await conn.fetchval("SELECT 1 FROM users WHERE user_id = $1", valid_ref)
-                    if not ref_exists:
-                        valid_ref = None
-                await conn.execute(
-                    """
-                    INSERT INTO users (
-                        user_id, username, stars, deposited_stars, inventory,
-                        referrer_id, ref_counted, referrals_count, last_daily_spin,
-                        rig_mode, last_seen, last_reminder
-                    )
-                    VALUES ($1, $2, 0, 0, '[]', $3, 0, 0, 0, 'normal', $4, 0)
-                    ON CONFLICT (user_id) DO NOTHING
-                    """,
-                    user_id,
-                    clean_uname,
-                    valid_ref,
-                    now_ts,
-                )
-                return {
-                    "is_new": True,
-                    "stars": 0.0,
-                    "deposited_stars": 0.0,
-                    "inventory": [],
-                    "referrals": 0,
-                    "ref_pending_spin": bool(valid_ref),
-                    "daily_cd": 0,
-                    "last_daily_spin": 0,
-                    "rig_mode": "normal",
-                }
-
-            if clean_uname and clean_uname != (row["username"] or ""):
-                await conn.execute(
-                    "UPDATE users SET last_seen = $1, username = $2 WHERE user_id = $3",
-                    now_ts,
-                    clean_uname,
-                    user_id,
-                )
-            else:
-                await conn.execute(
-                    "UPDATE users SET last_seen = $1 WHERE user_id = $2",
-                    now_ts,
-                    user_id,
-                )
-
-            try:
-                inv = json.loads(row["inventory"]) if row["inventory"] else []
-            except Exception:
-                inv = []
-            last_spin_ts = int(row["last_daily_spin"] or 0)
-            daily_cd = max(0, 86400 - (now_ts - last_spin_ts))
-            has_referrer = row["referrer_id"] is not None
-            ref_counted = int(row["ref_counted"] or 0) == 1
-            return {
-                "is_new": False,
-                "stars": round(float(row["stars"]), 2),
-                "inventory": inv,
-                "referrals": int(row["referrals_count"] or 0),
-                "daily_cd": daily_cd,
-                "last_daily_spin": last_spin_ts,
-                "rig_mode": row["rig_mode"] or "normal",
-                "deposited_stars": round(float(row["deposited_stars"] or 0), 2),
-                "ref_pending_spin": bool(has_referrer and not ref_counted),
-            }
-
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute(
             """
             SELECT stars, inventory, referrals_count, last_daily_spin, rig_mode,
-                   username, deposited_stars, referrer_id, ref_counted
+                   username, deposited_stars, referrer_id, ref_counted, lifetime_case_spun
             FROM users WHERE user_id = ?
             """,
             (user_id,),
@@ -386,12 +246,11 @@ async def get_user_data(user_id: int, username: str = "", ref_id: int | None = N
                 """
                 INSERT INTO users (
                     user_id, username, stars, deposited_stars, inventory,
-                    referrer_id, ref_counted, referrals_count, last_daily_spin,
-                    rig_mode, last_seen, last_reminder
+                    referrer_id, ref_counted, referrals_count, last_daily_spin, rig_mode, lifetime_case_spun
                 )
-                VALUES (?, ?, 0, 0, '[]', ?, 0, 0, 0, 'normal', ?, 0)
+                VALUES (?, ?, 0, 0, '[]', ?, 0, 0, 0, 'normal', 0)
                 """,
-                (user_id, clean_uname, valid_ref, now_ts),
+                (user_id, clean_uname, valid_ref),
             )
             await db.commit()
             return {
@@ -402,101 +261,34 @@ async def get_user_data(user_id: int, username: str = "", ref_id: int | None = N
                 "referrals": 0,
                 "ref_pending_spin": bool(valid_ref),
                 "daily_cd": 0,
-                "last_daily_spin": 0,
                 "rig_mode": "normal",
+                "lifetime_case_spun": False,
             }
 
-        updates = ["last_seen = ?"]
-        params: list = [now_ts]
         if clean_uname and clean_uname != (row[5] or ""):
-            updates.append("username = ?")
-            params.append(clean_uname)
-        params.append(user_id)
-        await db.execute(f"UPDATE users SET {', '.join(updates)} WHERE user_id = ?", params)
-        await db.commit()
+            await db.execute("UPDATE users SET username = ? WHERE user_id = ?", (clean_uname, user_id))
+            await db.commit()
 
         try:
             inv = json.loads(row[1]) if row[1] else []
         except Exception:
             inv = []
-        last_spin_ts = int(row[3] or 0)
-        daily_cd = max(0, 86400 - (now_ts - last_spin_ts))
+        now = int(time.time())
+        daily_cd = max(0, 86400 - (now - int(row[3] or 0)))
         has_referrer = row[7] is not None
         ref_counted = int(row[8] or 0) == 1
+        lifetime_spun = int(row[9] or 0) == 1
         return {
             "is_new": False,
             "stars": round(float(row[0]), 2),
             "inventory": inv,
             "referrals": int(row[2] or 0),
             "daily_cd": daily_cd,
-            "last_daily_spin": last_spin_ts,
             "rig_mode": row[4] or "normal",
             "deposited_stars": round(float(row[6] or 0), 2),
             "ref_pending_spin": bool(has_referrer and not ref_counted),
+            "lifetime_case_spun": lifetime_spun,
         }
-
-
-async def send_inactive_reminders_once():
-    now_ts = int(time.time())
-    cutoff_seen = now_ts - INACTIVE_AFTER_SECONDS
-    cutoff_rem = now_ts - REMINDER_COOLDOWN_SECONDS
-
-    if DATABASE_URL:
-        pool = await get_pg_pool()
-        async with pool.acquire() as conn:
-            rows = await conn.fetch(
-                """
-                SELECT user_id FROM users
-                WHERE user_id > 0
-                  AND last_seen <= $1
-                  AND last_reminder <= $2
-                """,
-                cutoff_seen,
-                cutoff_rem,
-            )
-            uids = [int(r["user_id"]) for r in rows]
-    else:
-        async with aiosqlite.connect(DB_PATH) as db:
-            cur = await db.execute(
-                """
-                SELECT user_id FROM users
-                WHERE user_id > 0
-                  AND last_seen <= ?
-                  AND last_reminder <= ?
-                """,
-                (cutoff_seen, cutoff_rem),
-            )
-            uids = [int(r[0]) for r in await cur.fetchall()]
-
-    kb = InlineKeyboardBuilder()
-    kb.button(text="❄️ Зайти в UpgraderGift", web_app=WebAppInfo(url=WEBAPP_URL))
-    markup = kb.as_markup()
-
-    for uid in uids:
-        text = random.choice(INACTIVE_REMINDER_TEMPLATES)
-        try:
-            await bot.send_message(chat_id=uid, text=text, parse_mode="HTML", reply_markup=markup)
-            if DATABASE_URL:
-                pool = await get_pg_pool()
-                async with pool.acquire() as conn:
-                    await conn.execute("UPDATE users SET last_reminder = $1 WHERE user_id = $2", now_ts, uid)
-            else:
-                async with aiosqlite.connect(DB_PATH) as db:
-                    await db.execute("UPDATE users SET last_reminder = ? WHERE user_id = ?", (now_ts, uid))
-                    await db.commit()
-            await asyncio.sleep(0.15)
-        except Exception as e:
-            logging.debug("Не удалось отправить напоминание игроку %s: %s", uid, e)
-
-
-async def inactive_reminder_loop():
-    await asyncio.sleep(25)
-    while True:
-        try:
-            await send_inactive_reminders_once()
-        except Exception as e:
-            logging.warning("Ошибка в цикле напоминаний: %s", e)
-        await asyncio.sleep(REMINDER_CHECK_INTERVAL)
 
 
 def admin_main_kb():
@@ -517,7 +309,7 @@ def fmt_num(val: float) -> str:
 async def cmd_start(message: Message, command: CommandObject):
     global ADMIN_CHAT_ID
     user = message.from_user
-    if user and user.username and user.username.lower() == ADMIN_USERNAME.lower():
+    if user.username and user.username.lower() == ADMIN_USERNAME.lower():
         ADMIN_CHAT_ID = user.id
 
     ref_id = None
@@ -530,12 +322,12 @@ async def cmd_start(message: Message, command: CommandObject):
     await get_user_data(user.id, username=user.username or "", ref_id=ref_id)
 
     kb = InlineKeyboardBuilder()
-    kb.button(text="❄️ Открыть UpgraderGift App", web_app=WebAppInfo(url=WEBAPP_URL))
+    kb.button(text="⚡ Открыть UpgraderGift App", web_app=WebAppInfo(url=WEBAPP_URL))
     await message.answer(
-        "❄️ <b>UpgraderGift — Зимний Апгрейдер Подарков!</b>\n\n"
+        "⚡ <b>UpgraderGift — Апгрейдер Подарков!</b>\n\n"
         "• Покупай подарки в магазине и улучшай их\n"
-        "• Зелёная полоска внизу — твой залёт\n"
-        "• Пополняй баланс по промокоду <code>V1P</code> и получай <b>+5%</b>",
+        "• Открой <b>бесплатный кейс (1 раз за всё время)</b>\n"
+        "• Активируй промокоды и крути ежедневный барабан в Профиле",
         parse_mode="HTML",
         reply_markup=kb.as_markup(),
     )
@@ -545,12 +337,12 @@ async def cmd_start(message: Message, command: CommandObject):
 async def cmd_admin(message: Message, state: FSMContext):
     global ADMIN_CHAT_ID
     user = message.from_user
-    if not user or not is_admin_check(user.id, user.username or ""):
+    if not is_admin_check(user.id, user.username or ""):
         return
     ADMIN_CHAT_ID = user.id
     await state.clear()
     await message.answer(
-        f"👑 <b>Админ-панель UpgraderGift (@{ADMIN_USERNAME})</b>\n\nВыбери действие:",
+        "👑 <b>Админ-панель UpgraderGift (@huylop)</b>\n\nВыбери действие:",
         parse_mode="HTML",
         reply_markup=admin_main_kb(),
     )
@@ -562,7 +354,7 @@ async def cb_admin_menu(call: CallbackQuery, state: FSMContext):
         return
     await state.clear()
     await call.message.edit_text(
-        f"👑 <b>Админ-панель UpgraderGift (@{ADMIN_USERNAME})</b>\n\nВыбери действие:",
+        "👑 <b>Админ-панель UpgraderGift (@huylop)</b>\n\nВыбери действие:",
         parse_mode="HTML",
         reply_markup=admin_main_kb(),
     )
@@ -607,38 +399,24 @@ async def step_bal_username(message: Message, state: FSMContext):
         await message.answer("Напиши @username или ID игрока:")
         return
 
-    if DATABASE_URL:
-        pool = await get_pg_pool()
-        async with pool.acquire() as conn:
-            if raw.isdigit():
-                row = await conn.fetchrow("SELECT user_id, username, stars FROM users WHERE user_id = $1", int(raw))
-            else:
-                row = await conn.fetchrow("SELECT user_id, username, stars FROM users WHERE LOWER(username) = $1", raw.lower())
-        if not row:
-            await message.answer(
-                f"❌ Игрок <code>@{raw}</code> не найден в базе бота.\n"
-                "Пусть он сначала зайдёт в бота, и попробуй снова:",
-                parse_mode="HTML",
-            )
-            return
-        target_uid, target_uname, cur_stars = int(row["user_id"]), row["username"] or str(row["user_id"]), round(float(row["stars"] or 0), 2)
-    else:
-        async with aiosqlite.connect(DB_PATH) as db:
-            if raw.isdigit():
-                cur = await db.execute("SELECT user_id, username, stars FROM users WHERE user_id = ?", (int(raw),))
-            else:
-                cur = await db.execute("SELECT user_id, username, stars FROM users WHERE LOWER(username) = ?", (raw.lower(),))
-            row = await cur.fetchone()
-        if not row:
-            await message.answer(
-                f"❌ Игрок <code>@{raw}</code> не найден в базе бота.\n"
-                "Пусть он сначала зайдёт в бота, и попробуй снова:",
-                parse_mode="HTML",
-            )
-            return
-        target_uid, target_uname, cur_stars = int(row[0]), row[1] or str(row[0]), round(float(row[2] or 0), 2)
+    async with aiosqlite.connect(DB_PATH) as db:
+        if raw.isdigit():
+            cur = await db.execute("SELECT user_id, username, stars FROM users WHERE user_id = ?", (int(raw),))
+        else:
+            cur = await db.execute("SELECT user_id, username, stars FROM users WHERE LOWER(username) = ?", (raw.lower(),))
+        row = await cur.fetchone()
 
+    if not row:
+        await message.answer(
+            f"❌ Игрок <code>@{raw}</code> не найден в базе бота.\n"
+            "Пусть он сначала зайдёт в бота, и попробуй снова:",
+            parse_mode="HTML",
+        )
+        return
+
+    target_uid, target_uname, cur_stars = int(row[0]), row[1] or str(row[0]), round(float(row[2] or 0), 2)
     await state.clear()
+
     await message.answer(
         f"💰 Игрок: <b>@{target_uname}</b> (ID: <code>{target_uid}</code>)\n"
         f"Текущий баланс: <b>{fmt_num(cur_stars)} ⭐️</b>\n\n"
@@ -651,18 +429,6 @@ async def step_bal_username(message: Message, state: FSMContext):
 async def apply_balance_delta(target_uid: int, op: str, amount: float) -> tuple[bool, str, float]:
     if amount <= 0:
         return False, "Сумма должна быть больше нуля", 0.0
-    if DATABASE_URL:
-        pool = await get_pg_pool()
-        async with pool.acquire() as conn:
-            row = await conn.fetchrow("SELECT stars, username FROM users WHERE user_id = $1", target_uid)
-            if not row:
-                return False, "Игрок не найден", 0.0
-            old_stars = float(row["stars"] or 0)
-            uname = row["username"] or str(target_uid)
-            new_stars = round(old_stars + amount, 2) if op == "add" else round(max(0.0, old_stars - amount), 2)
-            await conn.execute("UPDATE users SET stars = $1 WHERE user_id = $2", new_stars, target_uid)
-        return True, uname, new_stars
-
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute("SELECT stars, username FROM users WHERE user_id = ?", (target_uid,))
         row = await cur.fetchone()
@@ -670,7 +436,10 @@ async def apply_balance_delta(target_uid: int, op: str, amount: float) -> tuple[
             return False, "Игрок не найден", 0.0
         old_stars = float(row[0] or 0)
         uname = row[1] or str(target_uid)
-        new_stars = round(old_stars + amount, 2) if op == "add" else round(max(0.0, old_stars - amount), 2)
+        if op == "add":
+            new_stars = round(old_stars + amount, 2)
+        else:
+            new_stars = round(max(0.0, old_stars - amount), 2)
         await db.execute("UPDATE users SET stars = ? WHERE user_id = ?", (new_stars, target_uid))
         await db.commit()
     return True, uname, new_stars
@@ -848,22 +617,6 @@ async def msg_promo_reward(message: Message, state: FSMContext):
 
 
 async def save_new_promo(code: str, reward: float, max_uses: int):
-    if DATABASE_URL:
-        pool = await get_pg_pool()
-        async with pool.acquire() as conn:
-            await conn.execute(
-                """
-                INSERT INTO promocodes (code, reward, max_uses, used_count)
-                VALUES ($1, $2, $3, 0)
-                ON CONFLICT (code) DO UPDATE
-                SET reward = EXCLUDED.reward, max_uses = EXCLUDED.max_uses, used_count = 0
-                """,
-                code,
-                float(reward),
-                int(max_uses),
-            )
-        return
-
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
             "INSERT OR REPLACE INTO promocodes (code, reward, max_uses, used_count) VALUES (?, ?, ?, 0)",
@@ -923,18 +676,12 @@ async def msg_promo_uses(message: Message, state: FSMContext):
 async def cb_list_promos(call: CallbackQuery):
     if not is_admin_check(call.from_user.id, call.from_user.username or ""):
         return
-    if DATABASE_URL:
-        pool = await get_pg_pool()
-        async with pool.acquire() as conn:
-            rows = await conn.fetch("SELECT code, reward, max_uses, used_count FROM promocodes ORDER BY code DESC LIMIT 25")
-        items = [(r["code"], r["reward"], r["max_uses"], r["used_count"]) for r in rows]
-    else:
-        async with aiosqlite.connect(DB_PATH) as db:
-            cur = await db.execute("SELECT code, reward, max_uses, used_count FROM promocodes ORDER BY rowid DESC LIMIT 25")
-            items = await cur.fetchall()
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT code, reward, max_uses, used_count FROM promocodes ORDER BY rowid DESC LIMIT 25")
+        rows = await cur.fetchall()
 
     lines = ["📋 <b>Последние промокоды:</b>\n"]
-    for code, reward, max_uses, used in items:
+    for code, reward, max_uses, used in rows:
         lim = "♾" if max_uses == -1 else str(max_uses)
         lines.append(f"• <code>{code}</code> — <b>{fmt_num(reward)} ⭐️</b> ({used}/{lim})")
 
@@ -970,38 +717,24 @@ async def step_rig_username(message: Message, state: FSMContext):
         await message.answer("Напиши @username или ID игрока:")
         return
 
-    if DATABASE_URL:
-        pool = await get_pg_pool()
-        async with pool.acquire() as conn:
-            if raw.isdigit():
-                row = await conn.fetchrow("SELECT user_id, username, rig_mode FROM users WHERE user_id = $1", int(raw))
-            else:
-                row = await conn.fetchrow("SELECT user_id, username, rig_mode FROM users WHERE LOWER(username) = $1", raw.lower())
-        if not row:
-            await message.answer(
-                f"❌ Игрок <code>@{raw}</code> не найден в базе бота.\n"
-                "Пусть он сначала зайдёт в бота, и попробуй снова:",
-                parse_mode="HTML",
-            )
-            return
-        target_uid, target_uname, cur_mode = row["user_id"], row["username"] or str(row["user_id"]), row["rig_mode"] or "normal"
-    else:
-        async with aiosqlite.connect(DB_PATH) as db:
-            if raw.isdigit():
-                cur = await db.execute("SELECT user_id, username, rig_mode FROM users WHERE user_id = ?", (int(raw),))
-            else:
-                cur = await db.execute("SELECT user_id, username, rig_mode FROM users WHERE LOWER(username) = ?", (raw.lower(),))
-            row = await cur.fetchone()
-        if not row:
-            await message.answer(
-                f"❌ Игрок <code>@{raw}</code> не найден в базе бота.\n"
-                "Пусть он сначала зайдёт в бота, и попробуй снова:",
-                parse_mode="HTML",
-            )
-            return
-        target_uid, target_uname, cur_mode = row[0], row[1] or str(row[0]), row[2] or "normal"
+    async with aiosqlite.connect(DB_PATH) as db:
+        if raw.isdigit():
+            cur = await db.execute("SELECT user_id, username, rig_mode FROM users WHERE user_id = ?", (int(raw),))
+        else:
+            cur = await db.execute("SELECT user_id, username, rig_mode FROM users WHERE LOWER(username) = ?", (raw.lower(),))
+        row = await cur.fetchone()
 
+    if not row:
+        await message.answer(
+            f"❌ Игрок <code>@{raw}</code> не найден в базе бота.\n"
+            "Пусть он сначала зайдёт в бота, и попробуй снова:",
+            parse_mode="HTML",
+        )
+        return
+
+    target_uid, target_uname, cur_mode = row[0], row[1] or str(row[0]), row[2] or "normal"
     await state.clear()
+
     kb = InlineKeyboardBuilder()
     kb.button(text="🔥 100% — Всё залетает", callback_data=f"adm:setrig:{target_uid}:win100")
     kb.button(text="📈 +35% к шансу", callback_data=f"adm:setrig:{target_uid}:boost35")
@@ -1036,14 +769,9 @@ async def cb_set_rig(call: CallbackQuery):
         "lose0": "💀 0% — Ничего не залетает",
     }
 
-    if DATABASE_URL:
-        pool = await get_pg_pool()
-        async with pool.acquire() as conn:
-            await conn.execute("UPDATE users SET rig_mode = $1 WHERE user_id = $2", mode, target_uid)
-    else:
-        async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute("UPDATE users SET rig_mode = ? WHERE user_id = ?", (mode, target_uid))
-            await db.commit()
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET rig_mode = ? WHERE user_id = ?", (mode, target_uid))
+        await db.commit()
 
     await call.message.edit_text(
         f"✅ <b>Подкрут применён!</b>\n\n"
@@ -1066,40 +794,21 @@ async def success_pay(message: Message):
     user_id = message.from_user.id
     await get_user_data(user_id, username=message.from_user.username or "")
     if payload.startswith("upg_topup_"):
-        parts = payload.split("_")
-        base_amount = int(parts[2])
-        bonus_pct = int(parts[3]) if len(parts) > 3 else 0
-        credited = round(base_amount * (1.0 + bonus_pct / 100.0), 2)
-        if DATABASE_URL:
-            pool = await get_pg_pool()
-            async with pool.acquire() as conn:
-                await conn.execute(
-                    """
-                    UPDATE users
-                    SET stars = ROUND((stars + $1)::numeric, 2)::double precision,
-                        deposited_stars = ROUND((deposited_stars + $2)::numeric, 2)::double precision
-                    WHERE user_id = $3
-                    """,
-                    credited,
-                    float(base_amount),
-                    user_id,
-                )
-        else:
-            async with aiosqlite.connect(DB_PATH) as db:
-                await db.execute(
-                    """
-                    UPDATE users
-                    SET stars = ROUND(stars + ?, 2),
-                        deposited_stars = ROUND(deposited_stars + ?, 2)
-                    WHERE user_id = ?
-                    """,
-                    (credited, base_amount, user_id),
-                )
-                await db.commit()
+        amount = int(payload.split("_")[-1])
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                """
+                UPDATE users
+                SET stars = ROUND(stars + ?, 2),
+                    deposited_stars = ROUND(deposited_stars + ?, 2)
+                WHERE user_id = ?
+                """,
+                (amount, amount, user_id),
+            )
+            await db.commit()
         data = await get_user_data(user_id)
-        bonus_line = f" (включая +{bonus_pct}% по промокоду V1P)" if bonus_pct > 0 else ""
         await message.answer(
-            f"✅ Баланс пополнен на <b>+{fmt_num(credited)} ⭐️</b>{bonus_line}!\n"
+            f"✅ Баланс пополнен на <b>+{amount} ⭐️</b>!\n"
             f"Текущий баланс: <b>{data['stars']} ⭐️</b>\n"
             f"Всего пополнено: <b>{data['deposited_stars']} ⭐️</b>",
             parse_mode="HTML",
@@ -1125,34 +834,13 @@ APP_HTML = """<!DOCTYPE html>
   body {
     min-height: 100vh;
     background:
-      radial-gradient(circle at 50% 18%, rgba(34, 197, 94, 0.08) 0%, transparent 45%),
-      radial-gradient(circle at 50% 0%, rgba(56, 189, 248, 0.12) 0%, transparent 52%),
+      radial-gradient(circle at 50% 18%, rgba(132, 204, 22, 0.08) 0%, transparent 45%),
+      radial-gradient(circle at 50% 0%, rgba(56, 189, 248, 0.09) 0%, transparent 50%),
       linear-gradient(180deg, #0b0e14 0%, #101520 55%, #090c12 100%);
     background-attachment: fixed;
     color: #f1f5f9;
     padding: 12px 12px 32px;
     overflow-x: hidden;
-  }
-
-  .snow-layer {
-    position: fixed;
-    inset: 0;
-    pointer-events: none;
-    z-index: 1;
-    overflow: hidden;
-  }
-  .snowflake {
-    position: absolute;
-    top: -12px;
-    border-radius: 50%;
-    background: rgba(248, 250, 252, 0.78);
-    box-shadow: 0 0 6px rgba(186, 230, 253, 0.45);
-    animation: snowFall linear infinite;
-  }
-  @keyframes snowFall {
-    0% { transform: translate3d(0, -12px, 0); }
-    50% { transform: translate3d(14px, 50vh, 0); }
-    100% { transform: translate3d(-10px, 105vh, 0); }
   }
 
   .app-wrap {
@@ -1180,8 +868,12 @@ APP_HTML = """<!DOCTYPE html>
     cursor: pointer;
     white-space: nowrap;
   }
-  .logo span { color: #22c55e; }
-  .top-right { display: flex; align-items: center; gap: 6px; }
+  .logo span { color: #a3e635; }
+  .top-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
   .profile-btn {
     background: rgba(255, 255, 255, 0.06);
     border: 1px solid rgba(255, 255, 255, 0.14);
@@ -1193,9 +885,9 @@ APP_HTML = """<!DOCTYPE html>
     cursor: pointer;
   }
   .profile-btn.active {
-    background: rgba(34, 197, 94, 0.18);
-    border-color: #22c55e;
-    color: #dcfce7;
+    background: rgba(163, 230, 53, 0.18);
+    border-color: #a3e635;
+    color: #ecfccb;
   }
   .bal-pill {
     background: rgba(11, 14, 20, 0.95);
@@ -1244,7 +936,7 @@ APP_HTML = """<!DOCTYPE html>
     justify-content: center;
   }
   .slot-card.active-left { border-color: rgba(148, 163, 184, 0.35); }
-  .slot-card.active-right { border-color: rgba(34, 197, 94, 0.42); }
+  .slot-card.active-right { border-color: rgba(163, 230, 53, 0.35); }
 
   .cutout-img {
     object-fit: contain;
@@ -1302,7 +994,6 @@ APP_HTML = """<!DOCTYPE html>
     mask: radial-gradient(farthest-side, transparent calc(100% - 20px), #000 calc(100% - 19px));
     transition: background 0.25s ease, box-shadow 0.25s ease;
   }
-  .wheel-ring.has-zone { box-shadow: 0 0 18px rgba(34, 197, 94, 0.35); }
   .wheel-backdrop-disc {
     position: absolute;
     inset: 16px;
@@ -1342,8 +1033,8 @@ APP_HTML = """<!DOCTYPE html>
     height: 0;
     border-left: 8px solid transparent;
     border-right: 8px solid transparent;
-    border-bottom: 18px solid #22c55e;
-    filter: drop-shadow(0 0 8px rgba(34, 197, 94, 0.9));
+    border-bottom: 18px solid #fbbf24;
+    filter: drop-shadow(0 0 8px rgba(251, 191, 36, 0.85));
   }
 
   .presets-card {
@@ -1353,7 +1044,11 @@ APP_HTML = """<!DOCTYPE html>
     padding: 8px;
     margin-bottom: 10px;
   }
-  .presets-row { display: grid; grid-template-columns: repeat(7, 1fr); gap: 5px; }
+  .presets-row {
+    display: grid;
+    grid-template-columns: repeat(7, 1fr);
+    gap: 5px;
+  }
   .preset-btn {
     border: 1px solid rgba(255, 255, 255, 0.1);
     background: #141923;
@@ -1366,14 +1061,20 @@ APP_HTML = """<!DOCTYPE html>
     transition: 0.14s;
     text-align: center;
   }
-  .preset-btn:hover:not(:disabled) { border-color: rgba(255, 255, 255, 0.25); color: #e2e8f0; }
-  .preset-btn.active {
-    background: rgba(34, 197, 94, 0.18);
-    border-color: #22c55e;
-    color: #dcfce7;
-    box-shadow: 0 0 12px rgba(34, 197, 94, 0.24);
+  .preset-btn:hover:not(:disabled) {
+    border-color: rgba(255, 255, 255, 0.25);
+    color: #e2e8f0;
   }
-  .preset-btn:disabled { opacity: 0.32; cursor: not-allowed; }
+  .preset-btn.active {
+    background: rgba(163, 230, 53, 0.18);
+    border-color: #a3e635;
+    color: #ecfccb;
+    box-shadow: 0 0 12px rgba(163, 230, 53, 0.2);
+  }
+  .preset-btn:disabled {
+    opacity: 0.32;
+    cursor: not-allowed;
+  }
   .preset-hint {
     margin-top: 6px;
     font-size: 10px;
@@ -1382,25 +1083,32 @@ APP_HTML = """<!DOCTYPE html>
     text-align: center;
     min-height: 14px;
   }
-  .preset-hint.warn { color: #f87171; }
+  .preset-hint.warn {
+    color: #f87171;
+  }
 
   .btn-upgrade {
     width: 100%;
     border: none;
     border-radius: 14px;
     padding: 13px;
-    background: linear-gradient(135deg, #22c55e, #15803d);
+    background: linear-gradient(135deg, #65a30d, #16a34a);
     color: #fff;
     font-size: 13px;
     font-weight: 900;
     cursor: pointer;
     text-transform: uppercase;
     letter-spacing: 0.5px;
-    box-shadow: 0 4px 16px rgba(34, 197, 94, 0.28);
+    box-shadow: 0 4px 16px rgba(34, 197, 94, 0.25);
     margin-bottom: 12px;
     transition: 0.15s;
   }
-  .btn-upgrade:disabled { background: #1b212e; color: #64748b; box-shadow: none; cursor: not-allowed; }
+  .btn-upgrade:disabled {
+    background: #1b212e;
+    color: #64748b;
+    box-shadow: none;
+    cursor: not-allowed;
+  }
 
   .tabs-bar {
     display: grid;
@@ -1423,9 +1131,16 @@ APP_HTML = """<!DOCTYPE html>
     cursor: pointer;
     transition: 0.15s;
   }
-  .tab-btn.active { background: #2563eb; color: #fff; }
+  .tab-btn.active {
+    background: #2563eb;
+    color: #fff;
+  }
 
-  .filter-pills { display: flex; gap: 6px; margin-bottom: 10px; }
+  .filter-pills {
+    display: flex;
+    gap: 6px;
+    margin-bottom: 10px;
+  }
   .f-pill {
     flex: 1;
     border: 1px solid rgba(255, 255, 255, 0.1);
@@ -1437,7 +1152,11 @@ APP_HTML = """<!DOCTYPE html>
     border-radius: 9px;
     cursor: pointer;
   }
-  .f-pill.active { border-color: #fbbf24; color: #fbbf24; background: rgba(251, 191, 36, 0.12); }
+  .f-pill.active {
+    border-color: #fbbf24;
+    color: #fbbf24;
+    background: rgba(251, 191, 36, 0.12);
+  }
 
   .panel {
     background: rgba(18, 23, 35, 0.9);
@@ -1446,7 +1165,11 @@ APP_HTML = """<!DOCTYPE html>
     padding: 12px;
     margin-bottom: 12px;
   }
-  .gifts-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .gifts-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+  }
   .gift-card {
     background: #141a26;
     border: 1px solid rgba(255, 255, 255, 0.08);
@@ -1465,9 +1188,17 @@ APP_HTML = """<!DOCTYPE html>
     border-color: rgba(168, 85, 247, 0.35);
     background: radial-gradient(circle at 50% 20%, rgba(168, 85, 247, 0.14), #141a26);
   }
-  .gift-card.selected { border-color: #38bdf8; background: rgba(56, 189, 248, 0.14); }
-  .gift-card.selected-target { border-color: #22c55e; background: rgba(34, 197, 94, 0.14); }
-  .gift-card.invalid-target { opacity: 0.42; }
+  .gift-card.selected {
+    border-color: #38bdf8;
+    background: rgba(56, 189, 248, 0.14);
+  }
+  .gift-card.selected-target {
+    border-color: #a3e635;
+    background: rgba(163, 230, 53, 0.14);
+  }
+  .gift-card.invalid-target {
+    opacity: 0.42;
+  }
   .nft-tag {
     position: absolute;
     top: 4px;
@@ -1479,9 +1210,24 @@ APP_HTML = """<!DOCTYPE html>
     padding: 2px 5px;
     border-radius: 5px;
   }
-  .gift-card img.cutout-img { width: 50px; height: 50px; margin-bottom: 4px; }
-  .card-emoji { font-size: 36px; line-height: 1.15; margin-bottom: 4px; filter: drop-shadow(0 6px 10px rgba(0, 0, 0, 0.55)); }
-  .gift-card .g-name { font-size: 9px; font-weight: 900; text-transform: uppercase; line-height: 1.15; margin-bottom: 4px; }
+  .gift-card img.cutout-img {
+    width: 50px;
+    height: 50px;
+    margin-bottom: 4px;
+  }
+  .card-emoji {
+    font-size: 36px;
+    line-height: 1.15;
+    margin-bottom: 4px;
+    filter: drop-shadow(0 6px 10px rgba(0, 0, 0, 0.55));
+  }
+  .gift-card .g-name {
+    font-size: 9px;
+    font-weight: 900;
+    text-transform: uppercase;
+    line-height: 1.15;
+    margin-bottom: 4px;
+  }
   .gift-card .g-price {
     font-size: 10px;
     font-weight: 900;
@@ -1491,7 +1237,13 @@ APP_HTML = """<!DOCTYPE html>
     padding: 2px 7px;
     border-radius: 6px;
   }
-  .mini-actions { width: 100%; display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
+  .mini-actions {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-top: 6px;
+  }
   .act-btn {
     width: 100%;
     border: none;
@@ -1518,7 +1270,12 @@ APP_HTML = """<!DOCTYPE html>
     cursor: pointer;
   }
 
-  .prof-header-card { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+  .prof-header-card {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 12px;
+  }
   .prof-avatar {
     width: 58px;
     height: 58px;
@@ -1534,7 +1291,12 @@ APP_HTML = """<!DOCTYPE html>
     flex-shrink: 0;
   }
   .prof-avatar img { width: 100%; height: 100%; object-fit: cover; }
-  .stats-two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 10px; }
+  .stats-two-col {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
   .stat-tile {
     background: #141a26;
     border: 1px solid rgba(255, 255, 255, 0.08);
@@ -1558,7 +1320,11 @@ APP_HTML = """<!DOCTYPE html>
   }
   .req-banner b { color: #fff; }
 
-  .promo-row { display: flex; gap: 6px; margin-top: 8px; }
+  .promo-row {
+    display: flex;
+    gap: 6px;
+    margin-top: 8px;
+  }
   .clean-input {
     width: 100%;
     background: #0c1018;
@@ -1603,7 +1369,11 @@ APP_HTML = """<!DOCTYPE html>
     flex: 1;
     min-width: 0;
   }
-  .ref-btns { display: flex; gap: 5px; flex-shrink: 0; }
+  .ref-btns {
+    display: flex;
+    gap: 5px;
+    flex-shrink: 0;
+  }
   .copy-btn {
     background: #2563eb;
     border: none;
@@ -1657,7 +1427,12 @@ APP_HTML = """<!DOCTYPE html>
     border-bottom: 9px solid #fbbf24;
     z-index: 10;
   }
-  .daily-tape { display: flex; align-items: center; height: 100%; will-change: transform; }
+  .daily-tape {
+    display: flex;
+    align-items: center;
+    height: 100%;
+    will-change: transform;
+  }
   .drum-slot {
     width: 84px;
     height: 76px;
@@ -1671,12 +1446,20 @@ APP_HTML = """<!DOCTYPE html>
     border: 1px solid rgba(255, 255, 255, 0.1);
     background: #141a26;
   }
-  .drum-slot.star-win { background: rgba(251, 191, 36, 0.12); border-color: rgba(251, 191, 36, 0.42); }
+  .drum-slot.star-win {
+    background: rgba(251, 191, 36, 0.12);
+    border-color: rgba(251, 191, 36, 0.42);
+  }
   .drum-slot img.cutout-img { width: 44px; height: 44px; }
   .drum-slot .star-num { font-size: 17px; font-weight: 900; color: #fbbf24; }
   .drum-slot .sub-txt { font-size: 8px; font-weight: 900; color: #cbd5e1; margin-top: 2px; }
 
-  .topup-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 8px; }
+  .topup-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 6px;
+    margin-top: 8px;
+  }
   .topup-item {
     background: rgba(37, 99, 235, 0.16);
     border: 1px solid rgba(56, 189, 248, 0.3);
@@ -1700,7 +1483,9 @@ APP_HTML = """<!DOCTYPE html>
     justify-content: center;
     padding: 16px;
   }
-  .modal-backdrop.open { display: flex; }
+  .modal-backdrop.open {
+    display: flex;
+  }
   .modal-card {
     width: 100%;
     max-width: 360px;
@@ -1710,7 +1495,12 @@ APP_HTML = """<!DOCTYPE html>
     padding: 16px;
     box-shadow: 0 12px 36px rgba(0, 0, 0, 0.65);
   }
-  .modal-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+  .modal-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 10px;
+  }
   .modal-close {
     background: rgba(255, 255, 255, 0.08);
     border: none;
@@ -1722,7 +1512,11 @@ APP_HTML = """<!DOCTYPE html>
     font-weight: 900;
     cursor: pointer;
   }
-  .custom-pay-row { display: flex; gap: 6px; margin-top: 10px; }
+  .custom-pay-row {
+    display: flex;
+    gap: 6px;
+    margin-top: 10px;
+  }
 
   .toast {
     position: fixed;
@@ -1730,7 +1524,7 @@ APP_HTML = """<!DOCTYPE html>
     left: 50%;
     transform: translateX(-50%);
     background: #141a26;
-    border: 1px solid #22c55e;
+    border: 1px solid #a3e635;
     color: #fff;
     padding: 9px 16px;
     border-radius: 12px;
@@ -1745,7 +1539,6 @@ APP_HTML = """<!DOCTYPE html>
 </head>
 <body>
 
-<div class="snow-layer" id="snowLayer"></div>
 <div class="toast" id="toast"></div>
 
 <div class="modal-backdrop" id="topupModal" onclick="if(event.target===this)closeTopupModal()">
@@ -1763,9 +1556,6 @@ APP_HTML = """<!DOCTYPE html>
       <div class="topup-item" onclick="buyStars(150)">+150 ⭐️</div>
       <div class="topup-item" onclick="buyStars(500)">+500 ⭐️</div>
     </div>
-    <div style="margin-top:10px;">
-      <input type="text" class="clean-input" id="topupPromoInput" placeholder="Промокод при пополнении (например: V1P → +5%)">
-    </div>
     <div class="custom-pay-row">
       <input type="number" min="1" max="100000" class="clean-input" id="customTopupInput" placeholder="Своё число (например: 30)">
       <button class="promo-btn" onclick="buyCustomStars()">ОПЛАТИТЬ</button>
@@ -1775,7 +1565,7 @@ APP_HTML = """<!DOCTYPE html>
 
 <div class="app-wrap">
   <div class="top-bar">
-    <div class="logo" onclick="showMainView()">❄️ UPGRADER<span>GIFT</span></div>
+    <div class="logo" onclick="showMainView()">⚡ UPGRADER<span>GIFT</span></div>
     <div class="top-right">
       <button class="profile-btn" id="topProfBtn" onclick="toggleProfileView()">👤 Профиль</button>
       <div class="bal-pill">
@@ -1803,7 +1593,7 @@ APP_HTML = """<!DOCTYPE html>
         <div class="bottom-pointer"></div>
       </div>
       <div class="wheel-inner">
-        <div style="font-size:26px;font-weight:900;color:#22c55e;" id="chanceText">0.00%</div>
+        <div style="font-size:26px;font-weight:900;color:#a3e635;" id="chanceText">0.00%</div>
         <div style="font-size:10px;color:#94a3b8;font-weight:800;margin-top:2px;" id="multText">ВЫБЕРИ ПРЕДМЕТ</div>
       </div>
     </div>
@@ -1818,10 +1608,22 @@ APP_HTML = """<!DOCTYPE html>
         <button class="preset-btn" id="preset-50" onclick="selectPreset('chance', 50)">50%</button>
         <button class="preset-btn" id="preset-75" onclick="selectPreset('chance', 75)">75%</button>
       </div>
-      <div class="preset-hint" id="presetHint">Зелёная полоска внизу = залёт · Нажми x2–x8 или %</div>
+      <div class="preset-hint" id="presetHint">Нажми x2–x8 или % — цель подберётся сама</div>
     </div>
 
     <button class="btn-upgrade" id="upgBtn" onclick="runUpgrade()" disabled>⚡ ВЫБЕРИ ПРЕДМЕТ И ЦЕЛЬ</button>
+
+    <div class="panel">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <span style="font-size:13px;font-weight:900;">🎁 БЕСПЛАТНЫЙ КЕЙС</span>
+        <span style="font-size:10px;font-weight:900;color:#a3e635;" id="lifetimeStatusBadge">1 РАЗ В ЖИЗНИ</span>
+      </div>
+      <div style="font-size:11px;color:#94a3b8;margin-top:3px;">
+        Открывается только <b>один раз за всю жизнь</b> на аккаунт — выпадают звёзды или подарок!
+      </div>
+      <div style="margin-top:8px;text-align:center;font-size:12px;font-weight:900;color:#fbbf24;min-height:18px;" id="lifetimeResultBox"></div>
+      <button class="btn-upgrade" id="lifetimeCaseBtn" style="margin-top:8px;margin-bottom:0;" onclick="openLifetimeCase()">🎁 ОТКРЫТЬ БЕСПЛАТНЫЙ КЕЙС</button>
+    </div>
 
     <div class="tabs-bar">
       <button class="tab-btn active" id="tab-inv" onclick="switchTab('inv')">🎒 Инвентарь (<span id="invBadge">0</span>)</button>
@@ -1926,24 +1728,6 @@ const tgUser = tg.initDataUnsafe?.user || { id: 999999, first_name: "Игрок"
 const refUrl = `https://t.me/UpgraderGiftGame_bot?start=ref_${tgUser.id}`;
 const STORAGE_KEY = `upg_backup_${tgUser.id}`;
 
-function initSnow() {
-  const layer = document.getElementById("snowLayer");
-  if (!layer) return;
-  const flakesCount = 26;
-  for (let i = 0; i < flakesCount; i++) {
-    const flake = document.createElement("div");
-    flake.className = "snowflake";
-    const size = 2 + Math.random() * 3.5;
-    flake.style.width = `${size}px`;
-    flake.style.height = `${size}px`;
-    flake.style.left = `${Math.random() * 100}%`;
-    flake.style.opacity = `${0.25 + Math.random() * 0.55}`;
-    flake.style.animationDuration = `${7 + Math.random() * 9}s`;
-    flake.style.animationDelay = `${-Math.random() * 12}s`;
-    layer.appendChild(flake);
-  }
-}
-
 document.getElementById("profFullName").innerText = [tgUser.first_name, tgUser.last_name].filter(Boolean).join(" ") || "Игрок";
 document.getElementById("profUsername").innerText = tgUser.username ? `@${tgUser.username}` : "Без юзернейма";
 document.getElementById("profIdText").innerText = tgUser.id;
@@ -2013,7 +1797,8 @@ let state = {
   inventory: [],
   referrals: 0,
   dailyCd: 0,
-  lastDailySpin: 0,
+  lifetimeCaseSpun: false,
+  lifetimeOpening: false,
   selectedInvIdx: 0,
   selectedTargetId: "cake_50",
   activePresetKey: null,
@@ -2041,7 +1826,7 @@ function renderMedia(item, isSlot = false) {
   const src = resolveGiftSrc(item);
   const fbEmoji = item.emoji || "🎁";
   if (src) {
-    return `<img class="cutout-img" src="${src}" alt="${item.name || 'gift'}" onerror="this.outerHTML='<div class=\'${isSlot ? 'slot-emoji' : 'card-emoji'}\'>${fbEmoji}</div>'">`;
+    return `<img class="cutout-img" src="${src}" alt="${item.name || 'gift'}" onerror="this.outerHTML='<div class=\\'${isSlot ? 'slot-emoji' : 'card-emoji'}\\'>${fbEmoji}</div>'">`;
   }
   return `<div class="${isSlot ? 'slot-emoji' : 'card-emoji'}">${fbEmoji}</div>`;
 }
@@ -2077,9 +1862,8 @@ function saveLocalBackup() {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({
       stars: state.stars,
       depositedStars: state.depositedStars,
-      referrals: state.referrals,
-      lastDailySpin: state.lastDailySpin || 0,
-      inventory: state.inventory
+      inventory: state.inventory,
+      lifetimeCaseSpun: state.lifetimeCaseSpun
     }));
   } catch (e) {}
 }
@@ -2099,40 +1883,34 @@ async function loadState() {
     const uname = encodeURIComponent(tgUser.username || "");
     const r = await fetch(`/api/state?user_id=${tgUser.id}&username=${uname}`);
     const d = await r.json();
-    const backup = loadLocalBackup();
-    const nowSec = Math.floor(Date.now() / 1000);
 
-    if (d.is_new && backup && (backup.stars > 0 || (backup.inventory && backup.inventory.length > 0) || backup.referrals > 0 || backup.lastDailySpin > 0)) {
+    const backup = loadLocalBackup();
+    if (d.is_new && backup && (backup.stars > 0 || (backup.inventory && backup.inventory.length > 0))) {
       state.stars = backup.stars || 0;
       state.depositedStars = backup.depositedStars || 0;
-      state.referrals = backup.referrals || 0;
-      state.lastDailySpin = backup.lastDailySpin || 0;
       state.inventory = backup.inventory || [];
-      state.dailyCd = state.lastDailySpin ? Math.max(0, 86400 - (nowSec - state.lastDailySpin)) : 0;
+      state.lifetimeCaseSpun = !!backup.lifetimeCaseSpun;
       await saveState();
     } else {
       state.stars = d.stars || 0;
-      state.depositedStars = Math.max(d.deposited_stars || 0, (backup && backup.depositedStars) || 0);
-      state.referrals = Math.max(d.referrals || 0, (backup && backup.referrals) || 0);
-      state.lastDailySpin = Math.max(d.last_daily_spin || 0, (backup && backup.lastDailySpin) || 0);
-      state.dailyCd = state.lastDailySpin ? Math.max(0, 86400 - (nowSec - state.lastDailySpin)) : (d.daily_cd || 0);
+      state.depositedStars = d.deposited_stars || 0;
       state.inventory = d.inventory || [];
+      state.lifetimeCaseSpun = !!d.lifetime_case_spun;
       saveLocalBackup();
     }
 
+    state.referrals = d.referrals || 0;
+    state.dailyCd = d.daily_cd || 0;
     if (state.selectedInvIdx >= state.inventory.length) state.selectedInvIdx = 0;
     autoFixTargetIfNeeded();
     refreshAll();
   } catch (e) {
     const backup = loadLocalBackup();
-    const nowSec = Math.floor(Date.now() / 1000);
     if (backup) {
       state.stars = backup.stars || 0;
       state.depositedStars = backup.depositedStars || 0;
-      state.referrals = backup.referrals || 0;
-      state.lastDailySpin = backup.lastDailySpin || 0;
-      state.dailyCd = state.lastDailySpin ? Math.max(0, 86400 - (nowSec - state.lastDailySpin)) : 0;
       state.inventory = backup.inventory || [];
+      state.lifetimeCaseSpun = !!backup.lifetimeCaseSpun;
     }
     refreshAll();
   }
@@ -2153,12 +1931,75 @@ async function saveState(dailyUsed = false, addedDeposit = 0) {
       })
     });
     const d = await res.json();
-    if (typeof d.referrals === "number") state.referrals = Math.max(d.referrals, state.referrals || 0);
-    if (typeof d.deposited_stars === "number") state.depositedStars = Math.max(d.deposited_stars, state.depositedStars || 0);
+    if (typeof d.referrals === "number") state.referrals = d.referrals;
+    if (typeof d.deposited_stars === "number") state.depositedStars = d.deposited_stars;
     if (typeof d.stars === "number") state.stars = d.stars;
+    if (typeof d.lifetime_case_spun === "boolean") state.lifetimeCaseSpun = d.lifetime_case_spun;
     saveLocalBackup();
     updateSlotsAndWheel();
   } catch (e) {}
+}
+
+function updateLifetimeCaseUI() {
+  const btn = document.getElementById("lifetimeCaseBtn");
+  const badge = document.getElementById("lifetimeStatusBadge");
+  if (!btn || !badge) return;
+  if (state.lifetimeOpening) {
+    btn.disabled = true;
+    btn.innerText = "🎁 ОТКРЫВАЕМ КЕЙС...";
+    badge.innerText = "ОТКРЫТИЕ...";
+  } else if (state.lifetimeCaseSpun) {
+    btn.disabled = true;
+    btn.innerText = "✅ УЖЕ ОТКРЫТ (1 РАЗ В ЖИЗНИ)";
+    badge.innerText = "ИСПОЛЬЗОВАН";
+    badge.style.color = "#94a3b8";
+  } else {
+    btn.disabled = false;
+    btn.innerText = "🎁 ОТКРЫТЬ БЕСПЛАТНЫЙ КЕЙС";
+    badge.innerText = "1 РАЗ В ЖИЗНИ";
+    badge.style.color = "#a3e635";
+  }
+}
+
+async function openLifetimeCase() {
+  if (state.lifetimeOpening || state.lifetimeCaseSpun || state.spinning || state.upgradingLock) return;
+  state.lifetimeOpening = true;
+  updateLifetimeCaseUI();
+
+  try {
+    const res = await fetch("/api/lifetime-case", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: tgUser.id })
+    });
+    const d = await res.json();
+    state.lifetimeCaseSpun = true;
+
+    if (!d.ok) {
+      notify(d.error || "Бесплатный кейс уже был открыт");
+      refreshAll();
+      return;
+    }
+
+    state.stars = d.stars;
+    if (Array.isArray(d.inventory)) {
+      state.inventory = d.inventory;
+      state.selectedInvIdx = 0;
+      autoFixTargetIfNeeded();
+    }
+    saveLocalBackup();
+
+    const resBox = document.getElementById("lifetimeResultBox");
+    const msg = d.reward_text || "Приз получен!";
+    if (resBox) resBox.innerText = `🎉 Выпало: ${msg}`;
+    notify(`🎁 Бесплатный кейс открыт! Выпало: ${msg}`);
+    refreshAll();
+  } catch (e) {
+    notify("Ошибка при открытии кейса");
+  } finally {
+    state.lifetimeOpening = false;
+    updateLifetimeCaseUI();
+  }
 }
 
 function calcChanceForPair(invPrice, targetPrice) {
@@ -2207,7 +2048,7 @@ function applyActivePresetToTarget() {
   if (!state.activePresetKey) {
     if (hintEl) {
       hintEl.className = "preset-hint";
-      hintEl.innerText = "Зелёная полоска внизу = залёт · Нажми x2–x8 или %";
+      hintEl.innerText = "Нажми x2–x8 или % — цель подберётся сама";
     }
     return;
   }
@@ -2399,22 +2240,18 @@ function updateWithdrawBanner() {
 function renderBottomArc(chancePct) {
   const ring = document.getElementById("wheelRing");
   if (!ring || chancePct <= 0) {
-    if (ring) {
-      ring.style.background = "#1c2029";
-      ring.classList.remove("has-zone");
-    }
+    if (ring) ring.style.background = "#1c2029";
     return;
   }
-  ring.classList.add("has-zone");
-  const arcDeg = Math.min(356, Math.max(10, (chancePct / 100) * 360));
+  const arcDeg = Math.min(356, Math.max(8, (chancePct / 100) * 360));
   const half = arcDeg / 2;
   const startA = (360 - half) % 360;
   const endA = half;
 
   if (startA > endA) {
-    ring.style.background = `conic-gradient(from 0deg, #22c55e 0deg ${endA}deg, #16201c ${endA}deg ${startA}deg, #22c55e ${startA}deg 360deg)`;
+    ring.style.background = `conic-gradient(from 0deg, #a3e635 0deg ${endA}deg, #1c2029 ${endA}deg ${startA}deg, #a3e635 ${startA}deg 360deg)`;
   } else {
-    ring.style.background = `conic-gradient(from ${startA}deg, #22c55e 0deg ${arcDeg}deg, #16201c ${arcDeg}deg 360deg)`;
+    ring.style.background = `conic-gradient(from ${startA}deg, #a3e635 0deg ${arcDeg}deg, #1c2029 ${arcDeg}deg 360deg)`;
   }
 }
 
@@ -2426,6 +2263,7 @@ function updateSlotsAndWheel() {
   document.getElementById("invBadge").innerText = state.inventory.length;
   document.getElementById("profInvCount").innerText = state.inventory.length;
   updateWithdrawBanner();
+  updateLifetimeCaseUI();
   applyActivePresetToTarget();
 
   const dailyBtn = document.getElementById("dailySpinBtn");
@@ -2497,7 +2335,7 @@ function updateSlotsAndWheel() {
   const displayChance = calcChanceForPair(invItem.price, targetItem.price);
   const mult = (targetItem.price / invItem.price).toFixed(2);
   document.getElementById("chanceText").innerText = displayChance.toFixed(2) + "%";
-  document.getElementById("multText").innerText = `зелёная зона = залёт · x${mult}`;
+  document.getElementById("multText").innerText = displayChance >= 45 ? `средний шанс · x${mult}` : `шанс · x${mult}`;
 
   renderBottomArc(displayChance);
 
@@ -2755,7 +2593,7 @@ async function runUpgrade() {
 
   const winHalfDeg = Math.min(175, Math.max(6, ((displayChance / 100) * 360) / 2));
   const stopAngle = isWin
-    ? ((360 - winHalfDeg * 0.7 + Math.random() * (winHalfDeg * 1.4)) % 360)
+    ? ((360 - winHalfDeg * 0.75 + Math.random() * (winHalfDeg * 1.5)) % 360)
     : (winHalfDeg + 14 + Math.random() * Math.max(10, 360 - winHalfDeg * 2 - 28));
 
   const rotor = document.getElementById("arrowRotor");
@@ -2768,4 +2606,499 @@ async function runUpgrade() {
   const targetDeg = startDeg + deltaDeg;
 
   rotor.style.transition = "transform 5.2s cubic-bezier(0.08, 0.88, 0.14, 1)";
-  rotor.style.tra
+  rotor.style.transform = `rotate(${targetDeg}deg)`;
+
+  setTimeout(() => {
+    rotor.style.transition = "transform 0.55s cubic-bezier(0.22, 1, 0.36, 1)";
+    rotor.style.transform = `rotate(${targetDeg + (isWin ? 4 : -4)}deg)`;
+
+    setTimeout(() => {
+      rotor.style.transition = "transform 0.35s ease-out";
+      rotor.style.transform = "rotate(0deg)";
+      state.currentRotorDeg = 0;
+
+      setTimeout(() => {
+        state.spinning = false;
+        state.upgradingLock = false;
+        state._lockedChance = 0;
+
+        if (serverInv) {
+          state.inventory = serverInv;
+        } else {
+          state.inventory.splice(state.selectedInvIdx, 1);
+          if (isWin) state.inventory.unshift({ ...targetItem });
+        }
+        state.selectedInvIdx = 0;
+        autoFixTargetIfNeeded();
+        saveLocalBackup();
+
+        if (isWin) {
+          notify(`🎉 ЗАЛЕТЕЛО! Выигран ${targetItem.name} (${targetItem.price} ⭐️)!`);
+        } else {
+          notify("💥 Не повезло! Подарок сгорел");
+        }
+        refreshAll();
+      }, 360);
+    }, 560);
+  }, 5250);
+}
+
+const STAR_PRIZES = [1, 2, 4, 8];
+
+function buildDailyTape(forcedStar = null) {
+  const tape = document.getElementById("dailyTape");
+  tape.style.transition = "none";
+  tape.style.transform = "translateX(0px)";
+
+  let html = "";
+  for (let i = 0; i < 42; i++) {
+    if (i === 34 && forcedStar !== null) {
+      html += `
+        <div class="drum-slot star-win">
+          <div class="star-num">+${forcedStar} ⭐️</div>
+          <div class="sub-txt">БОНУС</div>
+        </div>
+      `;
+    } else if (i % 2 === 0) {
+      const g = NFT_GIFTS[Math.floor(Math.random() * NFT_GIFTS.length)];
+      html += `
+        <div class="drum-slot">
+          ${renderMedia(g, false)}
+          <div class="sub-txt">${g.name}</div>
+        </div>
+      `;
+    } else {
+      const s = STAR_PRIZES[Math.floor(Math.random() * STAR_PRIZES.length)];
+      html += `
+        <div class="drum-slot star-win">
+          <div class="star-num">+${s} ⭐️</div>
+          <div class="sub-txt">ЗВЁЗДЫ</div>
+        </div>
+      `;
+    }
+  }
+  tape.innerHTML = html;
+}
+
+function spinDailyBonus() {
+  if (state.dailySpinning) return;
+  if (state.dailyCd > 0) {
+    notify("Барабан доступен раз в 24 часа!");
+    return;
+  }
+
+  const weightedPool = [1, 1, 1, 2, 2, 2, 4, 4, 8];
+  const wonStars = weightedPool[Math.floor(Math.random() * weightedPool.length)];
+
+  state.dailySpinning = true;
+  state.dailyCd = 86400;
+  const btn = document.getElementById("dailySpinBtn");
+  btn.disabled = true;
+  btn.innerText = "🎡 КРУТИМ...";
+
+  buildDailyTape(wonStars);
+
+  const slotWidth = 92;
+  const centerView = document.querySelector(".daily-drum-wrap").offsetWidth / 2;
+  const offset = (34 * slotWidth) + (slotWidth / 2) - centerView + (Math.random() * 16 - 8);
+
+  requestAnimationFrame(() => {
+    const tape = document.getElementById("dailyTape");
+    tape.style.transition = "transform 4.2s cubic-bezier(0.12, 0.85, 0.18, 1)";
+    tape.style.transform = `translateX(-${offset}px)`;
+  });
+
+  setTimeout(() => {
+    state.dailySpinning = false;
+    state.stars = Math.round((state.stars + wonStars) * 100) / 100;
+    refreshAll();
+    saveState(true, 0);
+    notify(`🎉 Выпало +${wonStars} ⭐️ в ежедневном барабане!`);
+  }, 4400);
+}
+
+async function buyStars(amount) {
+  try {
+    const r = await fetch(`/api/invoice?amount=${amount}`);
+    const d = await r.json();
+    if (d.link && tg.openInvoice) {
+      closeTopupModal();
+      tg.openInvoice(d.link, (status) => {
+        if (status === "paid") {
+          state.stars += amount;
+          state.depositedStars += amount;
+          refreshAll();
+          saveState(false, amount);
+          notify(`✅ Баланс пополнен на +${amount} ⭐️!`);
+        }
+      });
+    } else {
+      notify("Открой приложение внутри Telegram для оплаты");
+    }
+  } catch (e) {
+    notify("Ошибка создания счёта");
+  }
+}
+
+buildDailyTape();
+loadState();
+</script>
+</body>
+</html>
+"""
+
+
+async def handle_index(request):
+    return web.Response(text=APP_HTML, content_type="text/html")
+
+
+async def api_get_state(request):
+    uid = int(request.query.get("user_id", 0))
+    uname = request.query.get("username", "")
+    data = await get_user_data(uid, username=uname)
+    return web.json_response(data)
+
+
+async def api_set_state(request):
+    body = await request.json()
+    uid = int(body.get("user_id", 0))
+    stars = float(body.get("stars", 0))
+    inv = json.dumps(body.get("inventory", []))
+    daily_used = bool(body.get("daily_used", False))
+    added_deposit = max(0.0, float(body.get("added_deposit", 0) or 0))
+
+    await get_user_data(uid)
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            UPDATE users
+            SET stars = ?,
+                inventory = ?,
+                deposited_stars = ROUND(deposited_stars + ?, 2)
+            WHERE user_id = ?
+            """,
+            (round(stars, 2), inv, round(added_deposit, 2), uid),
+        )
+        if daily_used:
+            now_ts = int(time.time())
+            await db.execute(
+                "UPDATE users SET last_daily_spin = ? WHERE user_id = ?",
+                (now_ts, uid),
+            )
+            cur = await db.execute("SELECT referrer_id, ref_counted FROM users WHERE user_id = ?", (uid,))
+            ref_row = await cur.fetchone()
+            if ref_row and ref_row[0] is not None and int(ref_row[1] or 0) == 0:
+                ref_uid = int(ref_row[0])
+                await db.execute("UPDATE users SET ref_counted = 1 WHERE user_id = ?", (uid,))
+                await db.execute(
+                    """
+                    UPDATE users
+                    SET referrals_count = referrals_count + 1,
+                        stars = ROUND(stars + ?, 2)
+                    WHERE user_id = ?
+                    """,
+                    (REF_SPIN_BONUS_STARS, ref_uid),
+                )
+        await db.commit()
+
+    asyncio.create_task(sync_db_to_github())
+    updated = await get_user_data(uid)
+    return web.json_response({
+        "ok": True,
+        "stars": updated["stars"],
+        "deposited_stars": updated["deposited_stars"],
+        "referrals": updated["referrals"],
+        "lifetime_case_spun": updated["lifetime_case_spun"],
+    })
+
+
+async def api_lifetime_case(request):
+    body = await request.json()
+    uid = int(body.get("user_id", 0))
+    if uid <= 0:
+        return web.json_response({"ok": False, "error": "Некорректный пользователь"})
+
+    data = await get_user_data(uid)
+    if data["lifetime_case_spun"]:
+        return web.json_response({
+            "ok": False,
+            "error": "Бесплатный кейс можно открыть только 1 раз в жизни!",
+            "lifetime_case_spun": True,
+        })
+
+    weights = [item["weight"] for item in LIFETIME_CASE_REWARDS]
+    chosen = random.choices(LIFETIME_CASE_REWARDS, weights=weights, k=1)[0]
+
+    new_stars = round(float(data["stars"]), 2)
+    inv = list(data["inventory"])
+    reward_text = chosen["label"]
+
+    if chosen["type"] == "stars":
+        add_s = float(chosen["stars"])
+        new_stars = round(new_stars + add_s, 2)
+    else:
+        gift_obj = {
+            "id": chosen["id"],
+            "name": chosen["name"],
+            "price": chosen["price"],
+            "isNft": bool(chosen.get("isNft", False)),
+            "emoji": chosen.get("emoji", "🎁"),
+            "img": chosen.get("img", ""),
+        }
+        inv.insert(0, gift_obj)
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            UPDATE users
+            SET stars = ?,
+                inventory = ?,
+                lifetime_case_spun = 1
+            WHERE user_id = ?
+            """,
+            (new_stars, json.dumps(inv), uid),
+        )
+        await db.commit()
+
+    asyncio.create_task(sync_db_to_github())
+    return web.json_response({
+        "ok": True,
+        "stars": new_stars,
+        "inventory": inv,
+        "lifetime_case_spun": True,
+        "reward_text": reward_text,
+    })
+
+
+async def api_upgrade(request):
+    body = await request.json()
+    uid = int(body.get("user_id", 0))
+    inv_idx = int(body.get("inv_idx", 0))
+    display_chance = float(body.get("display_chance", 0))
+    target_is_nft = bool(body.get("target_is_nft", False))
+    target_price = float(body.get("target_price", 0))
+
+    target_item = {
+        "id": body.get("target_id", ""),
+        "name": body.get("target_name", ""),
+        "price": target_price,
+        "isNft": target_is_nft,
+        "emoji": body.get("target_emoji", ""),
+        "img": body.get("target_img", ""),
+    }
+
+    data = await get_user_data(uid)
+    inv = data["inventory"]
+    rig_mode = data["rig_mode"]
+
+    if not (0 <= inv_idx < len(inv)):
+        return web.json_response({"ok": False, "win": False, "inventory": inv})
+
+    source_item = inv[inv_idx]
+    if target_price <= float(source_item.get("price", 0)):
+        return web.json_response({"ok": False, "win": False, "inventory": inv})
+
+    inv.pop(inv_idx)
+
+    if rig_mode == "lose0":
+        is_win = False
+    elif rig_mode == "win100":
+        is_win = True
+    else:
+        effective_chance = display_chance
+        if rig_mode == "boost35":
+            effective_chance = min(95.0, display_chance + 35.0)
+        elif rig_mode == "boost15":
+            effective_chance = min(90.0, display_chance + 15.0)
+        is_win = (random.random() * 100.0) < effective_chance
+
+    if is_win:
+        inv.insert(0, target_item)
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET inventory = ? WHERE user_id = ?", (json.dumps(inv), uid))
+        await db.commit()
+
+    asyncio.create_task(sync_db_to_github())
+    return web.json_response({"ok": True, "win": is_win, "inventory": inv})
+
+
+async def api_promo(request):
+    body = await request.json()
+    uid = int(body.get("user_id", 0))
+    code = str(body.get("code", "")).strip().upper()
+    if uid <= 0 or not code:
+        return web.json_response({"ok": False, "error": "Некорректный промокод"})
+
+    await get_user_data(uid)
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT reward, max_uses, used_count FROM promocodes WHERE code = ?", (code,))
+        row = await cur.fetchone()
+        if not row:
+            return web.json_response({"ok": False, "error": "Такого промокода нет"})
+
+        reward, max_uses, used_count = float(row[0]), int(row[1]), int(row[2])
+        if max_uses != -1 and used_count >= max_uses:
+            return web.json_response({"ok": False, "error": "Лимит активаций исчерпан"})
+
+        cur2 = await db.execute("SELECT 1 FROM promo_activations WHERE user_id = ? AND code = ?", (uid, code))
+        if await cur2.fetchone():
+            return web.json_response({"ok": False, "error": "Ты уже активировал этот код"})
+
+        await db.execute("INSERT INTO promo_activations (user_id, code) VALUES (?, ?)", (uid, code))
+        await db.execute("UPDATE promocodes SET used_count = used_count + 1 WHERE code = ?", (code,))
+        await db.execute("UPDATE users SET stars = ROUND(stars + ?, 2) WHERE user_id = ?", (reward, uid))
+        await db.commit()
+
+        cur3 = await db.execute("SELECT stars FROM users WHERE user_id = ?", (uid,))
+        new_stars = round(float((await cur3.fetchone())[0]), 2)
+
+    asyncio.create_task(sync_db_to_github())
+    return web.json_response({"ok": True, "reward": reward, "stars": new_stars})
+
+
+async def api_withdraw(request):
+    body = await request.json()
+    uid = int(body.get("user_id", 0))
+    raw_uname = str(body.get("username", "")).strip().lstrip("@")
+    user_label = f"@{raw_uname}" if raw_uname else f"ID {uid}"
+    inv_idx = int(body.get("inv_idx", -1))
+
+    data = await get_user_data(uid, username=raw_uname)
+    inv = data["inventory"]
+    refs = data["referrals"]
+    dep = data["deposited_stars"]
+
+    need_refs = max(0, WITHDRAW_MIN_REFERRALS - refs)
+    need_dep = max(0.0, WITHDRAW_MIN_DEPOSIT - dep)
+    if need_refs > 0 or need_dep > 0:
+        parts = []
+        if need_refs > 0:
+            parts.append(f"пригласить ещё {need_refs} друг(а/ей) после фри-спина")
+        if need_dep > 0:
+            dep_str = int(need_dep) if need_dep.is_integer() else need_dep
+            parts.append(f"пополнить баланс ещё на {dep_str} ⭐️")
+        return web.json_response({
+            "ok": False,
+            "error": f"Для вывода нужно: {' и '.join(parts)}"
+        })
+
+    if not (0 <= inv_idx < len(inv)):
+        return web.json_response({"ok": False, "error": "Подарок не найден в инвентаре"})
+
+    item = inv[inv_idx]
+    gname = item.get("name", "Подарок")
+    gprice = int(round(float(item.get("price", 0))))
+
+    if not REGULAR_GIFTS_BY_STARS:
+        await refresh_telegram_gifts()
+
+    gift_id = pick_regular_gift_id(gprice)
+    if not gift_id or uid <= 0:
+        if ADMIN_CHAT_ID:
+            try:
+                await bot.send_message(
+                    chat_id=ADMIN_CHAT_ID,
+                    text=(
+                        f"⚠️ На боте нет звёзд или подходящего обычного подарка, "
+                        f"и он не может выдать <b>{user_label}</b> подарок <b>{gname}</b> ({gprice} ⭐️)."
+                    ),
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+        return web.json_response({
+            "ok": False,
+            "error": "На боте нет звёзд для выдачи подарка"
+        })
+
+    try:
+        await bot.send_gift(
+            user_id=uid,
+            gift_id=gift_id,
+            text="🎁 Ваш обычный подарок из UpgraderGift!",
+        )
+    except Exception as e:
+        logging.warning(f"Не удалось выдать подарок {gname} для {user_label}: {e}")
+        if ADMIN_CHAT_ID:
+            try:
+                await bot.send_message(
+                    chat_id=ADMIN_CHAT_ID,
+                    text=(
+                        f"⚠️ На боте нет звёзд, и он не может выдать <b>{user_label}</b> "
+                        f"подарок <b>{gname}</b> ({gprice} ⭐️).\n"
+                        f"Причина: <code>{e}</code>"
+                    ),
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+        return web.json_response({
+            "ok": False,
+            "error": "На боте нет звёзд для выдачи подарка"
+        })
+
+    inv.pop(inv_idx)
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET inventory = ? WHERE user_id = ?", (json.dumps(inv), uid))
+        await db.commit()
+
+    asyncio.create_task(sync_db_to_github())
+
+    try:
+        await bot.send_message(
+            chat_id=uid,
+            text=f"🎁 Бот отправил вам обычный подарок за <b>{gname}</b> ({gprice} ⭐️)!",
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+
+    return web.json_response({"ok": True, "sent": True, "inventory": inv})
+
+
+async def api_invoice(request):
+    amount = int(request.query.get("amount", 100))
+    if amount < 1:
+        amount = 1
+    link = await bot.create_invoice_link(
+        title=f"Пополнение UpgraderGift: {amount} ⭐️",
+        description=f"Зачисление {amount} звезд на баланс UpgraderGift",
+        payload=f"upg_topup_{amount}",
+        provider_token="",
+        currency="XTR",
+        prices=[LabeledPrice(label="Stars", amount=amount)],
+    )
+    return web.json_response({"link": link})
+
+
+async def start_web():
+    app = web.Application()
+    app.router.add_get("/", handle_index)
+    app.router.add_get("/api/state", api_get_state)
+    app.router.add_post("/api/state", api_set_state)
+    app.router.add_post("/api/lifetime-case", api_lifetime_case)
+    app.router.add_post("/api/upgrade", api_upgrade)
+    app.router.add_post("/api/promo", api_promo)
+    app.router.add_post("/api/withdraw", api_withdraw)
+    app.router.add_get("/api/invoice", api_invoice)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.environ.get("PORT", 10000))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+
+
+async def main():
+    await init_db()
+    await refresh_telegram_gifts()
+    await start_web()
+    await bot.set_chat_menu_button(
+        menu_button=MenuButtonWebApp(text="⚡ Upgrader", web_app=WebAppInfo(url=WEBAPP_URL))
+    )
+    await bot.delete_webhook(drop_pending_updates=True)
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
