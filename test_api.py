@@ -115,6 +115,30 @@ class API(unittest.TestCase):
         self.assertEqual(report["free"],0)
 
     @offline
+    async def test_bank_gift(self):
+        tx = self.env["tx"]
+        self.env.update(MODE="live",ADMIN_CHAT_ID=11,OPENING=0)
+        await tx(roles.bootstrap,11)
+        gift = (await self.call("buy",gift_id="heart_15"))[1]["purchased"]
+        async def donate(key="bank-gift-001"):
+            return (await self.call("bank-gift",key,instance_id=gift["instance_id"],amount=999))[1]
+        for role in ("user","moderator","admin"):
+            await tx(roles.assign,11,1,role)
+            self.assertEqual((await self.call("state"))[1]["can_fund"],role=="admin")
+            if role!="admin":
+                self.assertFalse((await donate())["ok"])
+        self.env["MODE"]="pilot"
+        funds = await bank.read_balance(self.bot,tx)
+        before = (await tx(bank.report,funds,0))["free"]
+        for _ in range(2):
+            r = await donate()
+            self.assertEqual((r["amount"],r["stars"],r["inventory"]),(15,485,[]))
+        self.assertFalse((await donate("bank-gift-002"))["ok"])
+        self.assertEqual((await tx(bank.report,funds,0))["free"],before+15*bank.UNIT)
+        await tx(roles.assign,11,1,"user")
+        self.assertEqual((await self.call("state"))[0],403)
+
+    @offline
     async def test_permissions(self):
         tx = self.env["tx"]
         self.env["ADMIN_CHAT_ID"]=11
@@ -133,9 +157,10 @@ class API(unittest.TestCase):
             await tx(game.credit,uid,str(uid),f"upg:{uid}:15","XTR",15)
             self.bot.get_my_star_balance.return_value.amount += 15
             gift = (await self.call("buy",auth=signed(uid),gift_id="heart_15"))[1]["purchased"]
-            self.assertFalse((await self.call("withdraw","withdraw-0001",auth=signed(uid),
-                                 is_owner=True,instance_id=gift["instance_id"]))[1]["ok"])
-        self.bot.send_gift.assert_not_awaited()
+            result = (await self.call("withdraw","withdraw-0001",auth=signed(uid),
+                           is_owner=True,instance_id=gift["instance_id"]))[1]
+            self.assertEqual(result.get("sent",False),role=="admin")
+        self.assertEqual(self.bot.send_gift.await_count,2)
         await tx(roles.assign,11,2,"user")
         self.assertEqual(await tx(roles.role,2),"user")
         with self.assertRaises(ValueError):

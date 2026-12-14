@@ -361,6 +361,8 @@ def reserve(db, serial, item):
 
 
 def operate(db, uid, kind, body, key, stock, regular):
+    if kind == "bank-gift" and roles.role(db,uid) not in ("owner","admin"):
+        raise Reject("Нет доступа")
     data = account(db, uid)
     inv = data["inventory"]
     if kind == "upgrade-finalize":
@@ -382,7 +384,7 @@ def operate(db, uid, kind, body, key, stock, regular):
             raise Reject("Идентификатор операции уже использован")
         return dict(data, **json.loads(prior["result"]))
     result = {"ok": True}
-    if kind in ("sell","upgrade-prepare","withdraw"):
+    if kind in ("sell","bank-gift","upgrade-prepare","withdraw"):
         item = next((x for x in inv if x["instance_id"] == body.get("instance_id")), None)
         if not item:
             raise Reject("Предмет недоступен. Обновите инвентарь")
@@ -407,6 +409,9 @@ def operate(db, uid, kind, body, key, stock, regular):
                 prize["serial"] = serial
             inv.insert(0,prize)
             result["won_gift" if kind=="upgrade-prepare" else "purchased"] = prize
+    elif kind == "bank-gift":
+        # Removing the inventory liability frees its value exactly once.
+        result["amount"] = item["price"]
     elif kind == "sell":
         adjust(db,uid,item["price"])
         result["sold_price"] = item["price"]
@@ -420,7 +425,7 @@ def operate(db, uid, kind, body, key, stock, regular):
         adjust(db,uid,EXTRA_CASE_REWARD_STARS)
         db.execute("UPDATE users SET dop_progress=0 WHERE user_id=?", (uid,))
     elif kind == "withdraw":
-        if roles.role(db,uid) != "owner" and (
+        if roles.role(db,uid) not in ("owner","admin") and (
                 data["referrals"] < WITHDRAW_MIN_REFERRALS or data["deposited_stars"] < WITHDRAW_MIN_DEPOSIT):
             raise Reject("Для вывода нужно 4 реферала и пополнение на 25 ⭐")
         if item["isNft"]:
@@ -443,9 +448,9 @@ def operate(db, uid, kind, body, key, stock, regular):
         result.update(ok=False,pending=True,withdrawal_id=key,error="Вывод на проверке")
     else:
         raise Reject("Неизвестная операция")
-    if kind in ("sell","upgrade-prepare"):
+    if kind in ("sell","bank-gift","upgrade-prepare"):
         db.execute("DELETE FROM stock WHERE instance=? AND sent=0", (item["instance_id"],))
-    if kind in ("sell","upgrade-prepare","buy","withdraw"):
+    if kind in ("sell","bank-gift","upgrade-prepare","buy","withdraw"):
         save_inv(db,uid,inv)
     db.execute("INSERT INTO operations(uid,key,kind,params,result,created) VALUES(?,?,?,?,?,?)",
                (uid,key,kind,params,json.dumps(result),int(time.time())))

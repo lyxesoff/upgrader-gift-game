@@ -70,8 +70,8 @@ def payments_ready():
     return OPENING is not None and bool(regular)
 
 
-def allowed(uid):
-    return MODE != "pilot" or is_admin_check(uid)
+async def allowed(uid):
+    return MODE != "pilot" or is_admin_check(uid) or await tx(roles.role, uid) == "admin"
 
 
 async def tx(action, *args):
@@ -90,20 +90,15 @@ class AdminStates(StatesGroup):
     waiting_bal_username = State()
     funding = State()
 
-def admin_main_kb(owner):
+def admin_main_kb():
     kb = InlineKeyboardBuilder()
     if MODE != "legacy":
         kb.button(text="Пополнить банк", callback_data="fund:start")
         kb.button(text="Баланс банка", callback_data="fund:report")
         kb.button(text="История пополнений", callback_data="fund:history")
-        if MODE == "pilot" and not owner:
-            kb.adjust(1)
-            return kb.as_markup()
-    if owner:
-        kb.button(text="🎟 Сделать промокод", callback_data="adm:new_promo")
+    kb.button(text="🎟 Сделать промокод", callback_data="adm:new_promo")
     kb.button(text="💰 Балансы игроков", callback_data="adm:bal_user")
-    if owner:
-        kb.button(text="📋 Список промокодов", callback_data="adm:list_promos")
+    kb.button(text="📋 Список промокодов", callback_data="adm:list_promos")
     kb.adjust(1)
     return kb.as_markup()
 
@@ -115,7 +110,7 @@ def fmt_num(val: float) -> str:
 @dp.message(CommandStart())
 async def cmd_start(message: Message, command: CommandObject):
     user = message.from_user
-    if not allowed(user.id):
+    if not await allowed(user.id):
         await message.answer("Идёт закрытая проверка.")
         return
 
@@ -142,7 +137,7 @@ async def cmd_start(message: Message, command: CommandObject):
 
 async def permitted(event, level):
     msg = getattr(event, "message", event)
-    if not msg or msg.chat.type != "private" or not allowed(event.from_user.id):
+    if not msg or msg.chat.type != "private" or not await allowed(event.from_user.id):
         return False
     uid = event.from_user.id
     if is_admin_check(uid):
@@ -230,7 +225,7 @@ async def cmd_admin(message: Message, state: FSMContext):
     await message.answer(
         f"👑 <b>Админ-панель UpgraderGift (@{ADMIN_USERNAME})</b>\n\nВыбери действие:",
         parse_mode="HTML",
-        reply_markup=admin_main_kb(is_admin_check(message.from_user.id)),
+        reply_markup=admin_main_kb(),
     )
 
 
@@ -242,7 +237,7 @@ async def cb_admin_menu(call: CallbackQuery, state: FSMContext):
     await call.message.edit_text(
         f"👑 <b>Админ-панель UpgraderGift (@{ADMIN_USERNAME})</b>\n\nВыбери действие:",
         parse_mode="HTML",
-        reply_markup=admin_main_kb(is_admin_check(call.from_user.id)),
+        reply_markup=admin_main_kb(),
     )
     await call.answer()
 
@@ -290,13 +285,13 @@ async def step_bal_username(message: Message, state: FSMContext):
         f"Текущий баланс: <b>{fmt_num(cur_stars)} ⭐️</b>\n\n"
         "Баланс доступен только для чтения.",
         parse_mode="HTML",
-        reply_markup=admin_main_kb(is_admin_check(message.from_user.id)),
+        reply_markup=admin_main_kb(),
     )
 
 
 @dp.callback_query(F.data == "adm:new_promo")
 async def cb_new_promo(call: CallbackQuery, state: FSMContext):
-    if not await permitted(call, "owner"):
+    if not await permitted(call, "admin"):
         return
     await state.set_state(AdminStates.waiting_promo_code)
     kb = InlineKeyboardBuilder()
@@ -311,7 +306,7 @@ async def cb_new_promo(call: CallbackQuery, state: FSMContext):
 
 @dp.message(F.text, AdminStates.waiting_promo_code)
 async def step_promo_code(message: Message, state: FSMContext):
-    if not await permitted(message, "owner"):
+    if not await permitted(message, "admin"):
         return
     code = (message.text or "").strip().upper().replace(" ", "")
     if not re.fullmatch(r"[A-ZА-ЯЁІЇЄ0-9_-]{1,64}", code):
@@ -350,7 +345,7 @@ def promo_uses_kb():
 
 @dp.callback_query(AdminStates.waiting_promo_reward, F.data.startswith("adm:preward:"))
 async def cb_promo_reward(call: CallbackQuery, state: FSMContext):
-    if not await permitted(call, "owner"):
+    if not await permitted(call, "admin"):
         return
     reward = float(call.data.split(":")[-1])
     data = await state.get_data()
@@ -367,7 +362,7 @@ async def cb_promo_reward(call: CallbackQuery, state: FSMContext):
 
 @dp.message(F.text, AdminStates.waiting_promo_reward)
 async def msg_promo_reward(message: Message, state: FSMContext):
-    if not await permitted(message, "owner"):
+    if not await permitted(message, "admin"):
         return
     try:
         reward = float((message.text or "").replace(",", ".").strip())
@@ -393,7 +388,7 @@ async def save_new_promo(code: str, reward: float, max_uses: int):
 
 @dp.callback_query(AdminStates.waiting_promo_uses, F.data.startswith("adm:puses:"))
 async def cb_promo_uses(call: CallbackQuery, state: FSMContext):
-    if not await permitted(call, "owner"):
+    if not await permitted(call, "admin"):
         return
     max_uses = int(call.data.split(":")[-1])
     data = await state.get_data()
@@ -409,14 +404,14 @@ async def cb_promo_uses(call: CallbackQuery, state: FSMContext):
         f"⭐️ Награда: <b>{fmt_num(reward)} ⭐️</b>\n"
         f"👥 Лимит: <b>{uses_text}</b>",
         parse_mode="HTML",
-        reply_markup=admin_main_kb(is_admin_check(call.from_user.id)),
+        reply_markup=admin_main_kb(),
     )
     await call.answer()
 
 
 @dp.message(F.text, AdminStates.waiting_promo_uses)
 async def msg_promo_uses(message: Message, state: FSMContext):
-    if not await permitted(message, "owner"):
+    if not await permitted(message, "admin"):
         return
     try:
         max_uses = int((message.text or "").strip())
@@ -438,13 +433,13 @@ async def msg_promo_uses(message: Message, state: FSMContext):
         f"⭐️ Награда: <b>{fmt_num(reward)} ⭐️</b>\n"
         f"👥 Лимит: <b>{uses_text}</b>",
         parse_mode="HTML",
-        reply_markup=admin_main_kb(is_admin_check(message.from_user.id)),
+        reply_markup=admin_main_kb(),
     )
 
 
 @dp.callback_query(F.data == "adm:list_promos")
 async def cb_list_promos(call: CallbackQuery):
-    if not await permitted(call, "owner"):
+    if not await permitted(call, "admin"):
         return
     rows = await tx(storage.list_promos)
     lines = ["📋 <b>Последние промокоды:</b>\n"]
@@ -482,7 +477,7 @@ def fund_bank(db, uid, amount, key):
 def fund_history(db, uid):
     bank_staff(db, uid)
     lines = ["Последние переводы в банк · UTC"]
-    for row in db.execute("SELECT uid,result,created FROM operations WHERE kind='bank-fund' ORDER BY rowid DESC LIMIT 15"):
+    for row in db.execute("SELECT uid,result,created FROM operations WHERE kind IN ('bank-fund','bank-gift') ORDER BY rowid DESC LIMIT 15"):
         stamp = time.strftime("%d.%m.%Y %H:%M", time.gmtime(row["created"]))
         lines.append(f"{stamp} · ID {row['uid']} · +{json.loads(row['result'])['amount']} ⭐")
     return "\n".join(lines) if len(lines)>1 else "Переводов пока нет"
@@ -565,7 +560,7 @@ async def pending(message: Message):
 
 @dp.message(Command("resolve"))
 async def resolve(message: Message, command: CommandObject):
-    if not await permitted(message, "owner"):
+    if not await permitted(message, "admin"):
         return
     try:
         uid, key, status = (command.args or "").split()
@@ -580,7 +575,7 @@ async def resolve(message: Message, command: CommandObject):
 
 @dp.pre_checkout_query()
 async def pre_checkout(query: PreCheckoutQuery):
-    ok = payments_ready() and allowed(query.from_user.id)
+    ok = payments_ready() and await allowed(query.from_user.id)
     ok = ok and game.valid_invoice(
         query.from_user.id, query.invoice_payload, query.currency, query.total_amount, INVOICE_PREFIX)
     if ok:
@@ -702,7 +697,10 @@ def history(db, uid):
 
 def snapshot(db,uid,username):
     result = game.account(db,uid,username)
-    result["is_owner"] = is_admin_check(uid) and roles.role(db,uid) == "owner"
+    role = roles.role(db,uid)
+    result["is_owner"] = is_admin_check(uid) and role == "owner"
+    result["is_admin"] = result["is_owner"] or role == "admin"
+    result["can_fund"] = result["is_admin"] and MODE != "legacy"
     if MODE != "legacy":
         result["available_regular"] = sorted(regular)
     reserved = {r[0] for r in db.execute("SELECT serial FROM stock")}
@@ -716,7 +714,7 @@ async def api_handler(request):
     except (KeyError,TypeError,ValueError,AttributeError,IndexError):
         return web.json_response({"ok":False,"error":"Перезапустите Mini App"},status=401)
     uid = user["id"]
-    if not allowed(uid):
+    if not await allowed(uid):
         return web.json_response({"ok":False,"error":"Закрытая проверка"},status=403)
     kind = request.path.split("/")[-1]
     try:
@@ -754,6 +752,8 @@ async def api_handler(request):
             key = request.headers.get("Idempotency-Key","")
             if not re.fullmatch("[a-zA-Z0-9_-]{12,100}",key):
                 raise game.Reject("Обновите приложение")
+            if kind == "bank-gift" and MODE == "legacy":
+                raise game.Reject("Банк отключён")
             balance = None
             if kind in bank.PROTECTED:
                 try:
@@ -783,7 +783,7 @@ def application():
     app.router.add_get("/",handle_index)
     for action in ("state","invoice","history"):
         app.router.add_get("/api/"+action,api_handler,allow_head=False)
-    for action in ("buy","sell","daily-spin","friend-gift","dop-claim","upgrade-prepare",
+    for action in ("buy","sell","bank-gift","daily-spin","friend-gift","dop-claim","upgrade-prepare",
                    "upgrade-finalize","promo","withdraw"):
         app.router.add_post("/api/"+action,api_handler)
     return app

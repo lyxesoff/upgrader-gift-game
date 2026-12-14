@@ -336,7 +336,8 @@ async function loadState() {
     state.profileFailed = false;
     note.hidden = true;
     state.availableRegular = d.available_regular ? new Set(d.available_regular) : null;
-    state.isOwner = d.is_owner === true;
+    state.isAdmin = d.is_admin === true || d.is_owner === true;
+    state.canFund = d.can_fund === true;
     state.availableNft = new Set(d.available_nft || []);
 
     state.stars = d.stars || 0;
@@ -642,8 +643,8 @@ function updateWithdrawBanner() {
   const needDep = Math.max(0, 25 - state.depositedStars);
   const banner = document.getElementById("withdrawReqBanner");
   if (!banner) return;
-  if (state.isOwner) {
-    banner.textContent = "Владелец · вывод своих подарков без условий по рефералам и пополнению";
+  if (state.isAdmin) {
+    banner.textContent = "Вывод своих подарков без условий по рефералам и пополнению";
   } else if (needRefs === 0 && needDep === 0) {
     banner.innerHTML = `<svg class="ico check" aria-hidden="true"><use href="#i-check"/></svg> <span><b>Вывод доступен:</b> рефералов ${state.referrals}, пополнено <em>${state.depositedStars}/25 <svg class="ico gold" aria-hidden="true"><use href="#i-star"/></svg></em></span>`;
   } else {
@@ -776,6 +777,7 @@ function renderGrid() {
           <div class="g-price">${item.price} ⭐️</div>
           <div class="mini-actions">
             <button class="act-btn act-sell" onclick="event.stopPropagation(); sellGift(${idx})">Продать</button>
+          ${state.canFund ? `<button class="act-btn act-upgrade" onclick="event.stopPropagation(); sellGift(${idx}, true)">В призовой банк</button>` : ""}
           </div>
         </div>
       `).join("");
@@ -820,6 +822,7 @@ function renderGrid() {
         <div class="mini-actions">
           <button class="act-btn act-upgrade" onclick="upgradeFromProfile(${idx})">Апгрейд</button>
           <button class="act-btn act-sell" onclick="sellGift(${idx})">Продать</button>
+          ${state.canFund ? `<button class="act-btn act-upgrade" onclick="event.stopPropagation(); sellGift(${idx}, true)">В призовой банк</button>` : ""}
           <button class="act-btn act-withdraw" onclick="withdrawGift(${idx})">Вывести</button>
         </div>
       </div>
@@ -852,7 +855,7 @@ async function withdrawGift(idx) {
 
   const needRefs = Math.max(0, 4 - state.referrals);
   const needDep = Math.max(0, 25 - state.depositedStars);
-  if (!state.isOwner && (needRefs > 0 || needDep > 0)) {
+  if (!state.isAdmin && (needRefs > 0 || needDep > 0)) {
     const msgs = [];
     if (needRefs > 0) msgs.push(`рефералов: ещё ${needRefs}`);
     if (needDep > 0) msgs.push(`пополнить: ещё ${needDep} ⭐️`);
@@ -956,15 +959,21 @@ async function buyGift(id) {
   }
 }
 
-async function sellGift(idx) {
+async function sellGift(idx, toBank = false) {
   if (state.spinning || state.upgradingLock || state.dailySpinning) return;
   const item = state.inventory[idx];
   if (!item) return;
-
   let synced = false;
   state.upgradingLock = true;
   try {
-    const res = await api("/api/sell", {
+    if (toBank) {
+      if (!state.canFund) return;
+      const msg = `Передать «${item.name}» в призовой банк за ${item.price} ⭐? Предмет исчезнет, личный баланс не изменится. Отменить нельзя.`;
+      const confirmed = tg.showConfirm && tg.isVersionAtLeast?.("6.2")
+        ? await new Promise(resolve => tg.showConfirm(msg, resolve)) : window.confirm(msg);
+      if (!confirmed) return;
+    }
+    const res = await api(toBank ? "/api/bank-gift" : "/api/sell", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ user_id: tgUser.id, instance_id: item.instance_id })
@@ -980,7 +989,7 @@ async function sellGift(idx) {
     state.inventory = d.inventory || [];
     if (state.selectedInvIdx >= state.inventory.length) state.selectedInvIdx = 0;
     autoFixTargetIfNeeded();
-    notify(`Продано: +${d.sold_price} ⭐️`);
+    notify(toBank ? `В призовой банк +${d.amount} ⭐` : `Продано: +${d.sold_price} ⭐️`);
     synced = !item.isNft;
   } catch (e) {
     notify("Ошибка соединения");
