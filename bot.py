@@ -16,7 +16,7 @@ from aiogram.types import (
 
 logging.basicConfig(level=logging.INFO)
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9147798084:AAHilbMu6HVOzhN_VxuUl1lBWpi622WaZnA").strip()
 DB_PATH = os.getenv("DB_PATH", "stars_giveaway.db")
 DEFAULT_STARS = int(os.getenv("DEFAULT_STARS", "25"))
 
